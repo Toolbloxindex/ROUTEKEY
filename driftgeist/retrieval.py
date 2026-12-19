@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import math
 import os
+import sys
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -30,12 +31,47 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import faiss
 import numpy as np
 from numba import njit
 
+# On macOS (Darwin), importing faiss-cpu alongside OpenCV/NumPy triggers a fatal
+# duplicate libomp.dylib abort (OMP Error #15). Use pure NumPy BLAS (Apple Accelerate)
+# on macOS, or whenever faiss is not installed.
+if sys.platform == "darwin":
+    faiss = None
+else:
+    try:
+        import faiss
+    except Exception:
+        faiss = None
+
 from driftgeist.matcher import _curve_pivots
 from driftgeist.osm_graph import EARTH_RADIUS_M, RoadGraph, latlon_to_enu
+
+
+class _NumpyFlatIPIndex:
+    """Exact inner-product index using NumPy BLAS (Apple Accelerate on macOS; zero libomp conflict)."""
+
+    def __init__(self, vecs: np.ndarray) -> None:
+        self._vecs = np.ascontiguousarray(vecs, dtype=np.float32)
+        self.ntotal = int(self._vecs.shape[0])
+
+    def search(self, q_mat: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]:
+        n_q = int(q_mat.shape[0])
+        if self.ntotal == 0 or n_q == 0 or k <= 0:
+            return np.empty((n_q, 0), dtype=np.float32), np.empty((n_q, 0), dtype=np.int64)
+        k_eff = min(int(k), self.ntotal)
+        sims = np.asarray(q_mat, dtype=np.float32) @ self._vecs.T
+        if k_eff < self.ntotal:
+            part = np.argpartition(-sims, k_eff - 1, axis=1)[:, :k_eff]
+            part_vals = np.take_along_axis(sims, part, axis=1)
+            order = np.argsort(-part_vals, axis=1)
+            idxs = np.take_along_axis(part, order, axis=1).astype(np.int64)
+            dists = np.take_along_axis(part_vals, order, axis=1).astype(np.float32)
+        else:
+            idxs = np.argsort(-sims, axis=1).astype(np.int64)
+            dists = np.take_along_axis(sims, idxs, axis=1).astype(np.float32)
+        return dists, idxs
 
 SCHEMA_VERSION = 2
 
@@ -1544,6 +1580,8 @@ class HybridRegionIndex:
         if n_vec == 0:
             return None
         v = np.ascontiguousarray(vecs, dtype=np.float32)
+        if faiss is None:
+            return _NumpyFlatIPIndex(v)
         if n_vec <= IVF_THRESHOLD:
             idx = faiss.IndexFlatIP(CORRIDOR_DESC_DIM)
             idx.add(v)
@@ -1749,7 +1787,7 @@ class HybridRegionIndex:
             "corridor_vecs": self.corridor_vecs,
             "corridor_tiles": self.corridor_tiles,
         }
-        if self.faiss_index is not None and len(self.corridor_vecs) > IVF_THRESHOLD:
+        if faiss is not None and self.faiss_index is not None and not isinstance(self.faiss_index, _NumpyFlatIPIndex) and len(self.corridor_vecs) > IVF_THRESHOLD:
             payload["faiss_bytes"] = faiss.serialize_index(self.faiss_index)
 
         np.savez_compressed(tmp_path, **payload)
@@ -1779,7 +1817,7 @@ class HybridRegionIndex:
 
                 corridor_vecs = np.ascontiguousarray(d["corridor_vecs"], dtype=np.float32)
                 corridor_tiles = np.ascontiguousarray(d["corridor_tiles"], dtype=np.uint32)
-                if "faiss_bytes" in d.files:
+                if faiss is not None and "faiss_bytes" in d.files:
                     faiss_index = faiss.deserialize_index(d["faiss_bytes"])
                 else:
                     faiss_index = cls._build_faiss_index(corridor_vecs)
@@ -2126,7 +2164,7 @@ class HybridRegionIndex:
         q_mat = np.ascontiguousarray(np.vstack(q_vecs), dtype=np.float32)
         k = min(FAISS_TOPK, int(len(self._corridor_tile_idx)))
         # Avoid 12-thread OpenMP spin-up overhead on small/medium 12-D FAISS indexes.
-        if self.faiss_index.ntotal <= IVF_THRESHOLD:
+        if faiss is not None and not isinstance(self.faiss_index, _NumpyFlatIPIndex) and self.faiss_index.ntotal <= IVF_THRESHOLD:
             prev_threads = faiss.omp_get_max_threads()
             faiss.omp_set_num_threads(1)
             try:

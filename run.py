@@ -5,9 +5,14 @@ from __future__ import annotations
 
 import argparse
 import os
+import sys
 import threading
 import time
 import webbrowser
+
+# Guard against macOS duplicate libomp.dylib aborts before native libs load.
+if sys.platform == "darwin":
+    os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 import uvicorn
 
