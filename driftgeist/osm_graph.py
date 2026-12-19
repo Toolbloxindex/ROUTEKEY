@@ -30,8 +30,8 @@ DEFAULT_CACHE_DIR = Path(__file__).resolve().parent.parent / "cache" / "maps"
 SAMPLE_STEP_M = 5.0
 
 OVERPASS_MIRRORS = (
+    "https://overpass.openstreetmap.fr/api/interpreter",
     "https://overpass-api.de/api/interpreter",
-    "https://overpass.kumi.systems/api/interpreter",
     "https://lz4.overpass-api.de/api/interpreter",
     "https://z.overpass-api.de/api/interpreter",
 )
@@ -1260,8 +1260,9 @@ def _fetch_overpass_json(bbox: tuple[float, float, float, float], timeout_s: int
         f'  way["highway"~"{DRIVABLE_HIGHWAY_REGEX}"]({south:.6f},{west:.6f},{north:.6f},{east:.6f});\n'
         f'  relation["type"="restriction"]({south:.6f},{west:.6f},{north:.6f},{east:.6f});\n'
         f");\n"
-        f"(._;>;);\n"
         f"out body;\n"
+        f">;\n"
+        f"out skel qt;\n"
     )
     last_err: Exception | None = None
     for mirror in OVERPASS_MIRRORS:
@@ -1278,9 +1279,9 @@ def _fetch_overpass_json(bbox: tuple[float, float, float, float], timeout_s: int
                 continue
             resp.raise_for_status()
             payload = resp.json()
-            if "elements" in payload:
+            if payload.get("elements"):
                 return payload
-            last_err = RuntimeError(f"Unexpected Overpass payload from {mirror}")
+            last_err = RuntimeError(f"Empty/unexpected Overpass payload from {mirror}")
         except Exception as exc:
             last_err = exc
             time.sleep(0.4)
