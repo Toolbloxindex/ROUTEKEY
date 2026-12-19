@@ -45,9 +45,10 @@ from remotezip import RemoteZip
 from scipy.signal import savgol_filter
 from scipy.spatial.transform import Rotation
 
-DATA_DIR = Path("/root/driftgeist/benchmarks/data")
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DATA_DIR = REPO_ROOT / "benchmarks" / "data"
 MANIFEST_PATH = DATA_DIR / "manifest.json"
-YTDLP_BIN = "/root/driftgeist/.venv/bin/yt-dlp"
+YTDLP_BIN = shutil.which("yt-dlp") or str(REPO_ROOT / ".venv" / "bin" / "yt-dlp")
 
 KITTI_BASE = "https://s3.eu-central-1.amazonaws.com/avg-kitti/raw_data"
 KITTI_DRIVES = [
