@@ -1,0 +1,9 @@
+[project]
+name = "driftgeist"
+version = "0.1.0"
+description = "Global GPS-free video & trajectory geolocation via OpenStreetMap turn geometry"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
