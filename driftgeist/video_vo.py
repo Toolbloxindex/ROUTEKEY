@@ -809,7 +809,12 @@ class _MetricDepthModel:
             import torch
             from transformers import AutoImageProcessor, AutoModelForDepthEstimation
 
-            self.device = "cuda" if torch.cuda.is_available() else "cpu"
+            if torch.cuda.is_available():
+                self.device = "cuda"
+            elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+                self.device = "mps"
+            else:
+                self.device = "cpu"
             self.processor = AutoImageProcessor.from_pretrained(model_id)
             self.model = AutoModelForDepthEstimation.from_pretrained(model_id).to(self.device).eval()
             if self.device == "cuda":

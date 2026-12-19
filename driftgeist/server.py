@@ -148,12 +148,19 @@ def _get_system_info() -> dict[str, Any]:
 
     gpu_name: str | None = None
     cuda_ready = False
+    mps_ready = False
+    depth_deps = False
     try:
         import torch
 
         if torch.cuda.is_available():
             cuda_ready = True
             gpu_name = torch.cuda.get_device_name(0)
+        elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            mps_ready = True
+            gpu_name = f"{chip} (Apple Metal MPS)" if "apple" in chip.lower() else "Apple Metal (MPS)"
+        import transformers  # noqa: F401
+        depth_deps = True
     except Exception:
         pass
 
@@ -162,6 +169,8 @@ def _get_system_info() -> dict[str, Any]:
         "cpu": chip,
         "gpu": gpu_name,
         "cuda_ready": cuda_ready,
+        "mps_ready": mps_ready,
+        "depth_ready": bool((cuda_ready or mps_ready) and depth_deps),
         "arch": platform.machine(),
         "cores": os.cpu_count() or 1,
         "os": platform.system(),
@@ -493,7 +502,7 @@ async def api_status() -> dict[str, Any]:
         "inference_modes": ["offline", "live", "fixed_lag"],
         "speed_estimators": ["ground_plane", "fused", "depth"],
         "video_vo_ready": True,
-        "depth_gpu_ready": bool(sys_info["cuda_ready"]),
+        "depth_gpu_ready": bool(sys_info["depth_ready"]),
         "rust_compiler_ready": RUST_COMPILER_BIN.exists(),
     }
 

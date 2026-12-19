@@ -123,7 +123,7 @@
         <span class="tb-label">HOST</span>
         <span class="tb-meta mono tb-chip" id="sysChip">—</span>
         <span class="tb-meta mono" id="sysCores">— cores</span>
-        <span class="cap mono" id="capDepth" title="Metric depth estimator (CUDA)">DEPTH —</span>
+        <span class="cap mono" id="capDepth" title="Optional metric depth estimator (CUDA or Apple Metal MPS)">DEPTH —</span>
         <span class="cap mono" id="capRust" title="Native shard compiler (driftgeist-compile)">COMPILER —</span>
       </div>
 
@@ -329,7 +329,7 @@
                 </select>
               </div>
             </div>
-            <p class="hint hint-tight hidden" id="depthNote">Depth estimators require a CUDA GPU; none reported by host.</p>
+            <p class="hint hint-tight hidden" id="depthNote">Optional depth estimators require PyTorch + transformers on CUDA or Apple Silicon (MPS). Default Ground Plane runs natively on CPU and beat depth under 35×35 privacy blur.</p>
 
             <button type="button" class="btn btn-primary btn-block" id="runVideoBtn" disabled>
               <span id="runVideoLabel">Locate Video</span>
