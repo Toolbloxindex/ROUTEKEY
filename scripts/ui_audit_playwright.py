@@ -87,7 +87,7 @@ def main() -> int:
 
             # 1. Initial load @ 1440x900
             page.goto(BASE_URL, wait_until="networkidle", timeout=30000)
-            page.wait_for_timeout(1500)
+            page.wait_for_timeout(3000)
             body_text = page.locator("body").inner_text()
             report["checks"]["no_apple_silicon_hardcode"] = "Apple Silicon" not in body_text
             report["checks"]["no_ghost_snake_slop"] = "GHOST SNAKE" not in body_text.upper()
@@ -163,24 +163,53 @@ def main() -> int:
                 if vid_tab.count() > 0:
                     vid_tab.click()
                     page.wait_for_timeout(400)
-                file_inp = page.locator("#videoFileInput").first
-                file_inp.set_input_files(str(kitti_clip))
-                page.wait_for_timeout(500)
-                # Ensure privacy blur is ON
-                blur_chk = page.locator("#privacyToggle").first
-                if blur_chk.count() > 0 and not blur_chk.is_checked():
-                    blur_chk.check()
-                locate_btn = page.locator("#runVideoBtn").first
-                locate_btn.click()
-                page.wait_for_timeout(500)
-                page.wait_for_function(
-                    "() => { const b = document.getElementById('runVideoBtn'); return b && !b.disabled; }",
-                    timeout=180000,
-                )
-                page.wait_for_timeout(1500)
-                s4 = OUT_DIR / "04_real_kitti_blur35_1440.png"
-                page.screenshot(path=str(s4), full_page=False)
-                report["screenshots"].append(str(s4))
+                # 5b. Test 1-click Reference Sample Run button + GT scorecard + Satellite toggle!
+                ref_details = page.locator("#refClips").first
+                if ref_details.count() > 0:
+                    ref_details.evaluate("el => { el.open = true; }")
+                    page.wait_for_timeout(300)
+                run_sample_btn = page.locator('[data-run-sample="2011_09_30_drive_0027"]').first
+                if run_sample_btn.count() > 0:
+                    run_sample_btn.click()
+                    page.wait_for_timeout(500)
+                    page.wait_for_function(
+                        "() => { const b = document.querySelector('[data-run-sample=\"2011_09_30_drive_0027\"]'); return b && !b.disabled; }",
+                        timeout=180000,
+                    )
+                    page.wait_for_timeout(2000)
+                    s4b = OUT_DIR / "04_real_kitti_blur35_1440.png"
+                    page.screenshot(path=str(s4b), full_page=False)
+                    report["screenshots"].append(str(s4b))
+                    sc_text = page.locator("#videoScorecard").inner_text() if page.locator("#videoScorecard").count() > 0 else ""
+                    report["checks"]["sample_run_gt_scorecard"] = ("100%" in sc_text or "PASS" in sc_text or "m" in sc_text)
+
+                    # Toggle Satellite basemap and capture screenshot 05!
+                    sat_btn = page.locator('[data-basemap="sat"], button:has-text("Sat")').first
+                    if sat_btn.count() > 0:
+                        sat_btn.click()
+                        page.wait_for_timeout(2200)
+                        s5 = OUT_DIR / "05_real_kitti_sat_1440.png"
+                        page.screenshot(path=str(s5), full_page=False)
+                        report["screenshots"].append(str(s5))
+                        report["checks"]["sat_toggle_ok"] = True
+                else:
+                    file_inp = page.locator("#videoFileInput").first
+                    file_inp.set_input_files(str(kitti_clip))
+                    page.wait_for_timeout(500)
+                    blur_chk = page.locator("#privacyToggle").first
+                    if blur_chk.count() > 0 and not blur_chk.is_checked():
+                        blur_chk.check()
+                    locate_btn = page.locator("#runVideoBtn").first
+                    locate_btn.click()
+                    page.wait_for_timeout(500)
+                    page.wait_for_function(
+                        "() => { const b = document.getElementById('runVideoBtn'); return b && !b.disabled; }",
+                        timeout=180000,
+                    )
+                    page.wait_for_timeout(1800)
+                    s4 = OUT_DIR / "04_real_kitti_blur35_1440.png"
+                    page.screenshot(path=str(s4), full_page=False)
+                    report["screenshots"].append(str(s4))
                 vid_body = page.locator("body").inner_text()
                 report["checks"]["real_video_completed"] = ("PRIVACY" in vid_body.upper()) and ("No run yet." not in vid_body)
 

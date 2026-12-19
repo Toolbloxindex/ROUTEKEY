@@ -1,0 +1,32 @@
+{
+  "console_errors": [],
+  "page_errors": [],
+  "api_failures": [],
+  "checks": {
+    "no_apple_silicon_hardcode": true,
+    "no_ghost_snake_slop": true,
+    "has_driftgeist_brand": true,
+    "overflow_1440": {
+      "scrollW": 1440,
+      "clientW": 1440
+    },
+    "overflow_1280": {
+      "scrollW": 1280,
+      "clientW": 1280
+    },
+    "clue_resolved_tokyo": true,
+    "stress_has_candidates": true,
+    "karlsruhe_shard_loaded": true,
+    "sample_run_gt_scorecard": true,
+    "sat_toggle_ok": true,
+    "real_video_completed": true
+  },
+  "screenshots": [
+    "/root/driftgeist/benchmarks/ui_screenshots/01_initial_1440.png",
+    "/root/driftgeist/benchmarks/ui_screenshots/01_initial_1280.png",
+    "/root/driftgeist/benchmarks/ui_screenshots/02_clues_tokyo_1440.png",
+    "/root/driftgeist/benchmarks/ui_screenshots/03_blind_benchmark_1440.png",
+    "/root/driftgeist/benchmarks/ui_screenshots/04_real_kitti_blur35_1440.png",
+    "/root/driftgeist/benchmarks/ui_screenshots/05_real_kitti_sat_1440.png"
+  ]
+}

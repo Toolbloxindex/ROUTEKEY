@@ -1,0 +1,86 @@
+{
+  "city:Lisbon": {
+    "edges": 14788,
+    "road_km": 724.0,
+    "n_routes": 8,
+    "top1_strict_pct": 100.0,
+    "top1_pct": 100.0,
+    "top5_pct": 100.0,
+    "declared_locks": 8,
+    "false_locks": 0,
+    "false_lock_rate_pct": 0.0,
+    "mean_ms": 665.9
+  },
+  "city:Tokyo": {
+    "edges": 33274,
+    "road_km": 1206.11,
+    "n_routes": 8,
+    "top1_strict_pct": 87.5,
+    "top1_pct": 87.5,
+    "top5_pct": 87.5,
+    "declared_locks": 7,
+    "false_locks": 0,
+    "false_lock_rate_pct": 0.0,
+    "mean_ms": 965.2
+  },
+  "city:London": {
+    "edges": 43468,
+    "road_km": 978.48,
+    "n_routes": 8,
+    "top1_strict_pct": 75.0,
+    "top1_pct": 75.0,
+    "top5_pct": 75.0,
+    "declared_locks": 6,
+    "false_locks": 0,
+    "false_lock_rate_pct": 0.0,
+    "mean_ms": 735.9
+  },
+  "city:San Francisco": {
+    "edges": 22226,
+    "road_km": 899.99,
+    "n_routes": 8,
+    "top1_strict_pct": 37.5,
+    "top1_pct": 50.0,
+    "top5_pct": 50.0,
+    "declared_locks": 1,
+    "false_locks": 0,
+    "false_lock_rate_pct": 0.0,
+    "mean_ms": 1194.7
+  },
+  "shard:luxembourg": {
+    "edges": 102400,
+    "road_km": 7070.18,
+    "n_routes": 8,
+    "top1_strict_pct": 87.5,
+    "top1_pct": 87.5,
+    "top5_pct": 87.5,
+    "declared_locks": 6,
+    "false_locks": 0,
+    "false_lock_rate_pct": 0.0,
+    "mean_ms": 1027.7
+  },
+  "shard:karlsruhe-regbez": {
+    "edges": 477406,
+    "road_km": 22821.52,
+    "n_routes": 8,
+    "top1_strict_pct": 87.5,
+    "top1_pct": 87.5,
+    "top5_pct": 87.5,
+    "declared_locks": 6,
+    "false_locks": 0,
+    "false_lock_rate_pct": 0.0,
+    "mean_ms": 1044.3
+  },
+  "shard:portugal": {
+    "edges": 2379767,
+    "road_km": 182334.21,
+    "n_routes": 8,
+    "top1_strict_pct": 100.0,
+    "top1_pct": 100.0,
+    "top5_pct": 100.0,
+    "declared_locks": 8,
+    "false_locks": 0,
+    "false_lock_rate_pct": 0.0,
+    "mean_ms": 16412.6
+  }
+}

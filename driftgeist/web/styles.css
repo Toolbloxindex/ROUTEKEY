@@ -1484,31 +1484,86 @@ select {
   padding: 0 9px 6px;
 }
 
+.ref-clips > .hint b {
+  font-weight: 500;
+  color: var(--text-2);
+}
+
 .ref-list {
   border-top: 1px solid var(--line);
   max-height: 200px;
   overflow-y: auto;
 }
 
+.ref-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  border-bottom: 1px solid var(--line);
+}
+
+.ref-row:last-child {
+  border-bottom: 0;
+}
+
+.ref-row:hover {
+  background: var(--hover);
+}
+
 .ref-item {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   gap: 2px 8px;
+  min-width: 0;
   width: 100%;
-  padding: 6px 9px;
+  padding: 6px 4px 6px 9px;
   border: 0;
-  border-bottom: 1px solid var(--line);
   background: transparent;
   text-align: left;
   cursor: pointer;
 }
 
-.ref-list li:last-child .ref-item {
-  border-bottom: 0;
+.ref-item:focus-visible {
+  outline: 1px solid var(--blue-2);
+  outline-offset: -1px;
 }
 
-.ref-item:hover {
-  background: var(--hover);
+.ref-run {
+  height: 22px;
+  min-width: 48px;
+  margin-right: 8px;
+  padding: 0 8px 0 7px;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--text-2);
+}
+
+.ref-run .ico {
+  width: 10px;
+  height: 10px;
+  color: var(--blue-2);
+  fill: currentColor;
+}
+
+.ref-run:hover:not(:disabled) {
+  color: var(--text);
+  border-color: var(--blue);
+  background: var(--blue-dim);
+}
+
+.ref-run:disabled .ico {
+  color: inherit;
+}
+
+.ref-run.is-busy .ico {
+  display: none;
+}
+
+/* The clip currently being solved stays legible while every Run button is disabled. */
+.ref-run.is-busy:disabled {
+  color: var(--blue-2);
+  border-color: var(--blue);
+  background: var(--blue-dim);
 }
 
 .ref-name {
@@ -1594,6 +1649,62 @@ select {
   color: var(--text);
 }
 
+/* Compact 3-column variant (real-video GT verification under the preview) */
+.scorecard-compact .scorecard-head {
+  gap: 10px;
+  padding: 6px 9px;
+}
+
+.scorecard-compact .scorecard-head > span:first-child {
+  flex: none;
+}
+
+.scorecard-compact .scorecard-head .mono {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-2);
+}
+
+.kv-grid-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.kv-grid-3 > .kv:not(.kv-wide) {
+  padding: 6px 9px;
+  border-right: 1px solid var(--line);
+}
+
+.kv-grid-3 > .kv:nth-child(3n):not(.kv-wide) {
+  border-right: 0;
+}
+
+.kv-grid-3 > .kv:nth-last-child(-n + 3) {
+  border-bottom: 0;
+}
+
+.kv-grid-3 .kv dd {
+  font-size: 12.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vs-note {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 9px 8px;
+  font-size: 11px;
+  color: var(--text-2);
+}
+
+.vs-note .mono {
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+
 .v-good {
   color: #56c46c !important;
 }
@@ -1631,6 +1742,8 @@ select {
 /* ---------- Map toolbar ---------- */
 
 .map-toolbar {
+  /* Sized against its own width (not the viewport): the hypotheses panel can be open or collapsed. */
+  container: maptb / inline-size;
   display: flex;
   align-items: center;
   gap: 4px;
@@ -1640,15 +1753,40 @@ select {
   overflow-x: auto;
   overflow-y: hidden;
   white-space: nowrap;
+  scrollbar-width: none;
+}
+
+.map-toolbar::-webkit-scrollbar {
+  display: none;
 }
 
 .map-toolbar .tb-label {
   margin-right: 6px;
 }
 
+.map-toolbar .tb-spacer {
+  min-width: 4px;
+}
+
 .map-toolbar .btn-icon {
   width: 26px;
   height: 26px;
+}
+
+.lbl-short {
+  display: none;
+}
+
+/* Dark | Sat basemap toggle — same 22px rhythm as the layer chips */
+.basemap-seg {
+  margin-right: 2px;
+}
+
+.basemap-seg .seg-btn {
+  height: 18px;
+  padding: 0 7px;
+  font-size: 10.5px;
+  letter-spacing: 0.02em;
 }
 
 .chip {
@@ -1749,6 +1887,38 @@ select {
   border-radius: 50%;
   background: none;
   border: 1.5px solid var(--amber);
+}
+
+/* Toolbar density tiers (after the chip rules so they win at equal specificity).
+   Content budget measured from 1440/1280 captures: full ≈ 728px, compact ≈ 623px, short ≈ 570px.
+   1440×900 → ~752px of toolbar content (full); 1280×800 with hypotheses open → ~624px (short). */
+@container maptb (max-width: 739px) {
+  .map-toolbar .tb-layers-label {
+    display: none;
+  }
+  .map-toolbar .chip-box {
+    gap: 4px;
+    padding: 0 6px;
+    font-size: 10.5px;
+  }
+}
+
+@container maptb (max-width: 659px) {
+  .map-toolbar .chip .lbl-long {
+    display: none;
+  }
+  .map-toolbar .chip .lbl-short {
+    display: inline;
+  }
+}
+
+@container maptb (max-width: 589px) {
+  .map-toolbar .chip-box .sw {
+    display: none;
+  }
+  .map-toolbar .basemap-seg .seg-btn {
+    padding: 0 5px;
+  }
 }
 
 /* ---------- Map viewport ---------- */
@@ -2530,13 +2700,14 @@ select {
   background: var(--text);
 }
 
+/* Short copy fits one line at 1440; at 1280 it may wrap to a second line, never an ellipsis. */
 .cutoff-caption {
   font-size: 10.5px;
   color: var(--text-3);
-  line-height: 1.4;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  line-height: 1.35;
+  white-space: normal;
+  overflow-wrap: break-word;
+  text-wrap: pretty;
 }
 
 /* ==========================================================================

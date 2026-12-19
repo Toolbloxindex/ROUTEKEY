@@ -9,6 +9,7 @@
      POST /api/locate-video        multipart video geolocation (fail-closed privacy)
      POST /api/stress-test         blind route benchmark with ground truth
      GET  /api/benchmarks/samples  local reference clip manifest
+     POST /api/benchmarks/run-sample  1-click reference clip solve (+ GT evaluation)
      GET  /api/video/{job_id}      blurred preview (served via <video src>)
    ========================================================================== */
 
@@ -23,6 +24,25 @@
   const CUTOFF_SPREAD_M = 260; // backend anonymity cutoff spread threshold
   const COMPILE_CAP_MB = 950; // backend raw PBF safety cap
   const VIDEO_EXTS = [".mp4", ".mov", ".webm", ".mkv"];
+  const RESULT_FIT_PAD = 64; // px padding when framing a solved route
+  const BASEMAP_PREF_KEY = "driftgeist.basemap";
+
+  // Basemaps: keyless OpenFreeMap dark vector style; Esri Dark Gray Canvas raster fallback
+  // (graticule underneath as last resort); Esri World Imagery as the toggleable satellite layer.
+  const ESRI = "https://server.arcgisonline.com/ArcGIS/rest/services";
+  const BASEMAP = {
+    vectorStyle: "https://tiles.openfreemap.org/styles/dark",
+    darkBase: `${ESRI}/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}`,
+    darkRef: `${ESRI}/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}`,
+    imagery: `${ESRI}/World_Imagery/MapServer/tile/{z}/{y}/{x}`,
+    styleTimeoutMs: 8000,
+    darkAttribution:
+      'Tiles &copy; <a href="https://www.esri.com/" target="_blank" rel="noopener">Esri</a> — Esri, HERE, Garmin, &copy; OpenStreetMap contributors',
+    imageryAttribution:
+      'Imagery &copy; <a href="https://www.esri.com/" target="_blank" rel="noopener">Esri</a> — Maxar, Earthstar Geographics, GIS User Community',
+  };
+  const OVERLAY_SOURCES = ["area", "pick", "alt", "gt", "sel", "trail", "particles", "unc", "markers", "beacon"];
+  const NON_BASEMAP_SOURCES = new Set([...OVERLAY_SOURCES, "sat", "graticule"]);
 
   const COLOR = {
     blue: "#3B82F6",
@@ -198,6 +218,17 @@
     refClips: $("refClips"),
     refClipCount: $("refClipCount"),
     refClipList: $("refClipList"),
+    videoScorecard: $("videoScorecard"),
+    vsDrive: $("vsDrive"),
+    vsGrid: $("vsGrid"),
+    vsEndpoint: $("vsEndpoint"),
+    vsSymmetric: $("vsSymmetric"),
+    vsOverlap: $("vsOverlap"),
+    vsRank: $("vsRank"),
+    vsPass: $("vsPass"),
+    vsTop3: $("vsTop3"),
+    vsNote: $("vsNote"),
+    vsVerdict: $("vsVerdict"),
 
     // Benchmark
     scaleErrorSlider: $("scaleErrorSlider"),
@@ -231,6 +262,7 @@
     lyrGroundTruth: $("lyrGroundTruth"),
     lyrBbox: $("lyrBbox"),
     lyrPin: $("lyrPin"),
+    basemapGroup: $("basemapGroup"),
     btnFitView: $("btnFitView"),
     btnWorldView: $("btnWorldView"),
 
@@ -359,6 +391,8 @@
     symRanks: new Set(),
     replaySource: "map",
     revealed: true,
+    revealFitDone: true,
+    gt: [],
 
     // Playback
     t: 0,
@@ -376,8 +410,16 @@
     // Map
     map: null,
     mapReady: false,
+    basemap: "dark", // "dark" | "sat"
+    basemapKind: "vector", // "vector" (OpenFreeMap) | "raster" (Esri fallback)
     basemapErrors: 0,
     basemapOk: false,
+    satOk: false,
+    satErrors: 0,
+    styleSeen: false,
+    styleTimer: null,
+    noteTimer: null,
+    initialFitDone: false,
   };
 
   // ------------------------------------------------------------------------
@@ -489,6 +531,16 @@
 
   const safeShardId = (id) => String(id || "").replace(/[^a-zA-Z0-9_-]+/g, "_");
 
+  // "2011_09_30_drive_0027" -> "drive_0027" (compact label; full id goes in title).
+  const shortDriveId = (id) => {
+    const s = String(id || "");
+    const m = s.match(/drive_[A-Za-z0-9]+$/);
+    return m ? m[0] : s;
+  };
+
+  const prefersReducedMotion = () =>
+    typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
   function svgIcon(name) {
     return `<svg class="ico ico-14" aria-hidden="true"><use href="#${name}"></use></svg>`;
   }
@@ -576,6 +628,16 @@
 
     document.querySelectorAll("[data-load]").forEach((b) => {
       b.disabled = busy || b.dataset.blocked === "1";
+    });
+
+    document.querySelectorAll("[data-run-sample]").forEach((b) => {
+      const blocked = b.dataset.blocked === "1";
+      b.disabled = busy || !hasMap || blocked;
+      b.title = blocked
+        ? "Clip has no drive_id"
+        : !hasMap
+        ? "Load a map first"
+        : `Run ${b.dataset.runSample} on ${S.activeMap.name || "the active map"}`;
     });
   }
 
@@ -1193,6 +1255,7 @@
     dom.refClips.classList.remove("hidden");
     const nodes = S.refClips.map((c) => {
       const li = document.createElement("li");
+      li.className = "ref-row";
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "ref-item";
@@ -1212,18 +1275,23 @@
         `<span class="ref-desc">${escapeHtml(desc)}</span>`;
       btn.addEventListener("click", () => applyRefClip(c));
       li.appendChild(btn);
+
+      const run = document.createElement("button");
+      run.type = "button";
+      run.className = "btn btn-sm ref-run";
+      run.dataset.runSample = c.drive_id ? String(c.drive_id) : "";
+      if (!c.drive_id) run.dataset.blocked = "1";
+      run.setAttribute("aria-label", `Run reference clip ${c.drive_id || name} on the active map`);
+      run.innerHTML = `<svg class="ico ico-12" aria-hidden="true"><use href="#i-play"></use></svg><span>Run</span>`;
+      run.addEventListener("click", () => runSample(c, run));
+      li.appendChild(run);
       return li;
     });
     dom.refClipList.replaceChildren(...nodes);
+    syncActionStates();
   }
 
-  function applyRefClip(c) {
-    const start = Array.isArray(c.start_latlon) ? c.start_latlon : null;
-    if (start && isNum(start[0]) && isNum(start[1])) {
-      dom.clueInput.value = `${Number(start[0]).toFixed(5)}, ${Number(start[1]).toFixed(5)}`;
-    } else if (c.region) {
-      dom.clueInput.value = c.region;
-    }
+  function applyClipParams(c) {
     if (c.driving_side === "RHT" || c.driving_side === "LHT") {
       S.drivingSide = c.driving_side;
       setSeg(dom.drivingSideGroup, "side", c.driving_side);
@@ -1246,12 +1314,66 @@
       const fit = opts.find((v) => v >= Number(c.duration_sec));
       dom.maxDurationSelect.value = String(fit !== undefined ? fit : opts[opts.length - 1]);
     }
+  }
+
+  function applyRefClip(c) {
+    const start = Array.isArray(c.start_latlon) ? c.start_latlon : null;
+    if (start && isNum(start[0]) && isNum(start[1])) {
+      dom.clueInput.value = `${Number(start[0]).toFixed(5)}, ${Number(start[1]).toFixed(5)}`;
+    } else if (c.region) {
+      dom.clueInput.value = c.region;
+    }
+    applyClipParams(c);
     runClueSearch(dom.clueInput.value, { explicit: true });
     showNotice(
       dom.videoNotice,
-      `Reference clip ${c.video_file || c.drive_id}: clue, driving side, FOV and duration set. Load the city extract, then select this file as input.`,
+      `Reference clip ${c.video_file || c.drive_id}: clue, driving side, FOV and duration set. Load a map covering it, then press Run (or select this file as input).`,
       "info"
     );
+  }
+
+  async function runSample(c, btn) {
+    if (S.busy.kind) return;
+    const id = c && c.drive_id ? String(c.drive_id) : "";
+    if (!id) return;
+    if (!S.activeMap) {
+      showNotice(dom.videoNotice, "Load a map first — the reference clip is matched against the active road graph.", "error");
+      return;
+    }
+    applyClipParams(c);
+    const privacy = dom.privacyToggle.checked;
+    const body = {
+      drive_id: id,
+      privacy_blur: privacy,
+      blur_ksize: 35,
+      fov_preset: dom.fovSelect.value || "auto",
+      max_duration_sec: Number(dom.maxDurationSelect.value) || 180,
+      inference_mode: dom.inferenceModeSelect.value || "offline",
+      speed_estimator: dom.speedEstimatorSelect.value || "ground_plane",
+      driving_side_clue: S.drivingSide,
+    };
+
+    pause();
+    teardownVideo();
+    dom.videoScorecard.classList.add("hidden");
+    setBusy("sample", `REFERENCE ${shortDriveId(id)} · ${privacy ? "BLURRING · " : ""}VO · MATCHING`, btn);
+    showNotice(
+      dom.videoNotice,
+      privacy
+        ? `Running ${id} on ${S.activeMap.name || "the active map"} — frames blurred (35×35) before optical flow.`
+        : `Running ${id} on ${S.activeMap.name || "the active map"} — privacy blur is OFF; the unblurred clip will be served back for preview.`,
+      privacy ? "info" : "warn"
+    );
+    try {
+      const res = await postJson("/api/benchmarks/run-sample", body);
+      showNotice(dom.videoNotice, "");
+      ingestResult(res, "sample");
+      refreshStatus();
+    } catch (err) {
+      showNotice(dom.videoNotice, `Reference clip ${id}: ${err.message}`, "error");
+    } finally {
+      clearBusy();
+    }
   }
 
   // ------------------------------------------------------------------------
@@ -1315,6 +1437,7 @@
 
     pause();
     teardownVideo();
+    dom.videoScorecard.classList.add("hidden");
     setBusy("video", "UPLOADING 0%", dom.runVideoBtn);
     dom.runVideoLabel.textContent = "Uploading";
     showNotice(
@@ -1462,7 +1585,20 @@
   }
 
   const isLive = () => S.mode === "live";
-  const hasGT = () => Boolean(S.result?.ground_truth?.geojson_coords?.length >= 2);
+  const hasGT = () => S.gt.length >= 2;
+
+  // Ground-truth polyline: blind benchmark (ground_truth.geojson_coords) or reference clip
+  // (gt_geojson_coords, only drawn when the GT actually lies on the active map).
+  function extractGt(res) {
+    if (!res) return [];
+    const valid = (arr) =>
+      Array.isArray(arr) ? arr.filter((c) => Array.isArray(c) && isNum(c[0]) && isNum(c[1])).map((c) => [Number(c[0]), Number(c[1])]) : [];
+    const bench = valid(res.ground_truth?.geojson_coords);
+    if (bench.length >= 2) return bench;
+    if (res.gt_in_active_map === false) return [];
+    const sample = valid(res.gt_geojson_coords);
+    return sample.length >= 2 ? sample : [];
+  }
   const candidates = () => (S.result && Array.isArray(S.result.candidates) ? S.result.candidates : []);
   const selectedCandidate = () => {
     const c = candidates();
@@ -1549,6 +1685,7 @@
     S.kind = kind;
     S.mode = ["live", "fixed_lag", "offline"].includes(res.inference_mode) ? res.inference_mode : "offline";
     S.statusKey = resolveStatusKey(res);
+    S.gt = extractGt(res);
 
     const motion = res.motion_summary || {};
     const ghostRaw = Array.isArray(motion.ghost_points) ? motion.ghost_points : [];
@@ -1577,12 +1714,13 @@
     S.causalTrailIdx = -2;
     S.causalTrail = [];
     S.revealed = !isLive();
+    S.revealFitDone = !isLive();
 
     if (res.map_summary && (!S.activeMap || S.activeMap.cache_key !== res.map_summary.cache_key)) {
       setActiveMap(res.map_summary);
     }
 
-    setSpeed(kind === "video" ? 1 : 4);
+    setSpeed(kind === "bench" ? 4 : 1);
     renderStatus();
     renderPosterior();
     renderRunline();
@@ -1593,6 +1731,7 @@
     renderTicks();
     renderReplaySourceControls();
     setupVideo();
+    renderVideoScorecard();
 
     dom.mapHud.classList.remove("hidden");
     dom.lyrGroundTruth.disabled = !hasGT();
@@ -1606,6 +1745,7 @@
     fitForNewResult();
     frame(0, true);
     play();
+    if (kind !== "bench") revealVideoResult();
   }
 
   function clearResult() {
@@ -1613,6 +1753,8 @@
     S.result = null;
     S.kind = null;
     S.statusKey = null;
+    S.gt = [];
+    S.revealFitDone = true;
     S.snaps = [];
     S.snapTimes = [];
     S.ghost = [];
@@ -1670,6 +1812,7 @@
     dom.runMetaLine.textContent = "";
 
     dom.scorecard.classList.add("hidden");
+    dom.videoScorecard.classList.add("hidden");
     renderManeuvers();
     renderCutoff();
     dom.scrubberTicks.replaceChildren();
@@ -1732,7 +1875,8 @@
     }
     setStateClass(dom.assessment, meta.cls);
     dom.assessState.textContent = meta.label;
-    dom.assessMode.textContent = `${MODE_SHORT[S.mode]} · ${S.kind === "bench" ? "BENCHMARK" : "VIDEO"}`;
+    const kindLabel = S.kind === "bench" ? "BENCHMARK" : S.kind === "sample" ? "REFERENCE" : "VIDEO";
+    dom.assessMode.textContent = `${MODE_SHORT[S.mode]} · ${kindLabel}`;
     dom.assessText.textContent = `${meta.text} ${detail}`;
 
     let note = "";
@@ -1948,6 +2092,72 @@
     dom.scScale.title = `Injected: scale ${fmtFixed(inj, 2)}×, yaw noise ${fmtFixed(res.ground_truth.injected_yaw_noise_deg, 1)} °/s · route ${fmtMeters(res.ground_truth.total_dist_m)}, ${fmtInt(res.ground_truth.turn_count)} turns`;
   }
 
+  // Real-video ground-truth verification (reference clips via /api/benchmarks/run-sample).
+  function renderVideoScorecard() {
+    const res = S.result;
+    const card = dom.videoScorecard;
+    const ev = res && res.evaluation && typeof res.evaluation === "object" ? res.evaluation : null;
+    const outside = Boolean(res) && res.gt_in_active_map === false;
+    if (!res || S.kind === "bench" || (!ev && !outside)) {
+      card.classList.add("hidden");
+      return;
+    }
+    card.classList.remove("hidden");
+
+    const id = res.sample_drive_id ? String(res.sample_drive_id) : "";
+    dom.vsDrive.textContent = id ? shortDriveId(id) : res.filename || "—";
+    dom.vsDrive.title = [id, res.sample_region].filter(Boolean).join(" · ");
+
+    dom.vsGrid.classList.toggle("hidden", outside);
+    dom.vsNote.classList.toggle("hidden", !outside);
+    if (outside) {
+      const rejected = S.statusKey === "OUT_OF_MAP";
+      dom.vsVerdict.textContent = rejected ? "Correctly rejected · OUT OF MAP" : `Expected OUT OF MAP · got ${finalMeta().label}`;
+      setValueClass(dom.vsVerdict, rejected ? "v-good" : "v-warn");
+      return;
+    }
+
+    dom.vsEndpoint.textContent = fmtMeters(ev.endpoint_error_m);
+    setValueClass(dom.vsEndpoint, errClass(ev.endpoint_error_m) || null);
+    dom.vsSymmetric.textContent = fmtMeters(ev.symmetric_route_error_m);
+    setValueClass(dom.vsSymmetric, errClass(ev.symmetric_route_error_m) || null);
+    dom.vsOverlap.textContent = fmtPct(ev.directed_overlap_pct, 1);
+    const ov = Number(ev.directed_overlap_pct);
+    setValueClass(dom.vsOverlap, isNum(ev.directed_overlap_pct) ? (ov >= 80 ? "v-good" : ov >= 50 ? "v-warn" : "v-bad") : null);
+    const rank = ev.best_matching_rank;
+    dom.vsRank.textContent = isNum(rank) ? `#${rank}` : "MISS";
+    setValueClass(dom.vsRank, Number(rank) === 1 ? "v-good" : isNum(rank) ? "v-warn" : "v-bad");
+    if (typeof ev.strict_pass === "boolean") {
+      dom.vsPass.textContent = ev.strict_pass ? "PASS" : "FAIL";
+      setValueClass(dom.vsPass, ev.strict_pass ? "v-good" : "v-bad");
+    } else {
+      dom.vsPass.textContent = "—";
+      setValueClass(dom.vsPass, null);
+    }
+    dom.vsTop3.textContent = fmtMeters(ev.best_top3_mean_error_m);
+    setValueClass(dom.vsTop3, errClass(ev.best_top3_mean_error_m) || null);
+  }
+
+  // Bring the synced (blurred) preview + GT card into view inside the left rail.
+  function revealVideoResult() {
+    const visible = (el) => !el.classList.contains("hidden");
+    const first = visible(dom.videoPreview) ? dom.videoPreview : visible(dom.videoScorecard) ? dom.videoScorecard : null;
+    if (!first) return;
+    if (dom.paneVideo.classList.contains("hidden")) selectTab("video");
+    const last = visible(dom.videoScorecard) ? dom.videoScorecard : first;
+    requestAnimationFrame(() => {
+      const rail = first.closest(".rail");
+      if (!rail) return;
+      const rr = rail.getBoundingClientRect();
+      const a = first.getBoundingClientRect();
+      const b = last.getBoundingClientRect();
+      const margin = 10;
+      if (a.top >= rr.top + margin && b.bottom <= rr.bottom - margin) return;
+      const top = Math.max(0, rail.scrollTop + (a.top - rr.top) - margin);
+      rail.scrollTo({ top, behavior: prefersReducedMotion() ? "auto" : "smooth" });
+    });
+  }
+
   function renderManeuvers() {
     const list = S.maneuvers;
     dom.maneuverCount.textContent = String(list.length);
@@ -2014,7 +2224,8 @@
       dom.cutoffExposed.style.width = "0%";
       dom.cutoffPin.classList.add("hidden");
       dom.cutoffPlayhead.style.left = "0%";
-      dom.cutoffCaption.textContent = `Time at which the posterior collapses to a unique location (spread ≤ ${CUTOFF_SPREAD_M} m).`;
+      dom.cutoffCaption.textContent = `Posterior collapse time (spread ≤ ${CUTOFF_SPREAD_M} m).`;
+      dom.cutoffCaption.title = `Time at which the posterior collapses to a unique location (spread ≤ ${CUTOFF_SPREAD_M} m).`;
       return;
     }
     const dur = Math.max(S.duration, 0.1);
@@ -2024,10 +2235,12 @@
       dom.cutoffPin.classList.add("hidden");
       if (S.statusKey === "OUT_OF_MAP") {
         dom.cutoffBadge.textContent = "NO COLLAPSE";
-        dom.cutoffCaption.textContent = "Out of map — no unique location was established on the active region.";
+        dom.cutoffCaption.textContent = "Out of map — no unique location on this region.";
+        dom.cutoffCaption.title = "Out of map — no unique location was established on the active region.";
       } else {
         dom.cutoffBadge.textContent = "NOT REACHED";
-        dom.cutoffCaption.textContent = `Spread never held below ${CUTOFF_SPREAD_M} m — the clip stayed geometrically ambiguous throughout.`;
+        dom.cutoffCaption.textContent = `Spread never ≤ ${CUTOFF_SPREAD_M} m — whole clip stays anonymous.`;
+        dom.cutoffCaption.title = `Spread never held below ${CUTOFF_SPREAD_M} m — the clip stayed geometrically ambiguous throughout.`;
       }
       setValueClass(dom.cutoffBadge, "v-good");
       return;
@@ -2040,7 +2253,8 @@
     const step = isNum(res.anonymity_cutoff_step) ? ` · STEP ${res.anonymity_cutoff_step}` : "";
     dom.cutoffBadge.textContent = `${fmtClock(S.cutoffT)}${step}`;
     setValueClass(dom.cutoffBadge, "v-warn");
-    dom.cutoffCaption.textContent = `Unique after ${fmtClock(S.cutoffT)} (${pct.toFixed(0)}% of clip). Footage before this instant does not single out a location at ≤ ${CUTOFF_SPREAD_M} m.`;
+    dom.cutoffCaption.textContent = `Unique after ${fmtClock(S.cutoffT)} (${pct.toFixed(0)}%) — earlier footage remains anonymous.`;
+    dom.cutoffCaption.title = `Unique after ${fmtClock(S.cutoffT)} (${pct.toFixed(0)}% of clip). Footage before this instant does not single out a location at ≤ ${CUTOFF_SPREAD_M} m.`;
   }
 
   function renderTicks() {
@@ -2309,6 +2523,11 @@
       S.lastPoseKey = "";
       renderRoutes();
       applyLayerVisibility();
+      // LIVE: the answer may only be framed once playback has actually reached the end.
+      if (revealed && !S.revealFitDone) {
+        S.revealFitDone = true;
+        fitResult(true);
+      }
     }
 
     const source = effectiveSource();
@@ -2731,19 +2950,20 @@
     return fc(features);
   }
 
-  function buildStyle() {
+  // Offline-tolerant fallback: Esri Dark Gray Canvas raster over a local graticule.
+  function buildFallbackStyle() {
     return {
       version: 8,
       sources: {
         graticule: { type: "geojson", data: buildGraticule() },
-        basemap: {
+        "esri-dark": {
           type: "raster",
-          tiles: ["a", "b", "c", "d"].map((s) => `https://${s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}@2x.png`),
+          tiles: [BASEMAP.darkBase],
           tileSize: 256,
-          maxzoom: 20,
-          attribution:
-            '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/attributions" target="_blank" rel="noopener">CARTO</a>',
+          maxzoom: 16,
+          attribution: BASEMAP.darkAttribution,
         },
+        "esri-dark-ref": { type: "raster", tiles: [BASEMAP.darkRef], tileSize: 256, maxzoom: 16 },
       },
       layers: [
         { id: "bg", type: "background", paint: { "background-color": COLOR.ink } },
@@ -2761,7 +2981,8 @@
           filter: ["==", ["get", "major"], true],
           paint: { "line-color": "#262D38", "line-width": 1 },
         },
-        { id: "basemap", type: "raster", source: "basemap", paint: { "raster-fade-duration": 0 } },
+        { id: "esri-dark", type: "raster", source: "esri-dark", paint: { "raster-fade-duration": 0 } },
+        { id: "esri-dark-ref", type: "raster", source: "esri-dark-ref", paint: { "raster-fade-duration": 0 } },
       ],
     };
   }
@@ -2788,13 +3009,42 @@
     return ctx.getImageData(0, 0, s, s);
   }
 
-  function addOverlayLayers(map) {
+  // Satellite raster sits directly BELOW the DRIFTGEIST overlays, so Dark/Sat is a pure
+  // visibility flip — no setStyle(), GeoJSON sources and layers are never torn down.
+  function ensureSatLayer(map) {
+    if (!map.getSource("sat")) {
+      map.addSource("sat", {
+        type: "raster",
+        tiles: [BASEMAP.imagery],
+        tileSize: 256,
+        maxzoom: 19,
+        attribution: BASEMAP.imageryAttribution,
+      });
+    }
+    if (!map.getLayer("sat")) {
+      map.addLayer(
+        {
+          id: "sat",
+          type: "raster",
+          source: "sat",
+          layout: { visibility: S.basemap === "sat" ? "visible" : "none" },
+          paint: { "raster-fade-duration": 0 },
+        },
+        map.getLayer("area-fill") ? "area-fill" : undefined
+      );
+    }
+  }
+
+  // Idempotent: safe on every style (re)load — OpenFreeMap vector, Esri raster fallback, or both.
+  function ensureOverlayLayers(map) {
+    ensureSatLayer(map);
+
     Object.entries(STATE_COLOR).forEach(([k, color]) => {
       const id = `veh-${k}`;
       if (!map.hasImage(id)) map.addImage(id, vehicleImage(color), { pixelRatio: 2 });
     });
 
-    ["area", "pick", "alt", "gt", "sel", "trail", "particles", "unc", "markers", "beacon"].forEach((id) => {
+    OVERLAY_SOURCES.forEach((id) => {
       if (!map.getSource(id)) map.addSource(id, { type: "geojson", data: fc() });
     });
 
@@ -2958,13 +3208,15 @@
 
   function initMap() {
     if (typeof maplibregl === "undefined") {
-      dom.basemapNote.textContent = "Map library failed to load — viewport unavailable";
-      dom.basemapNote.classList.remove("hidden");
+      showBasemapNote("Map library failed to load — viewport unavailable");
       return;
     }
+    S.basemap = loadBasemapPref();
+    setSeg(dom.basemapGroup, "basemap", S.basemap);
+
     const map = new maplibregl.Map({
       container: dom.mapEl,
-      style: buildStyle(),
+      style: BASEMAP.vectorStyle,
       center: WORLD_VIEW.center,
       zoom: WORLD_VIEW.zoom,
       attributionControl: false,
@@ -2974,42 +3226,27 @@
       maxPitch: 0,
       fadeDuration: 0,
     });
+    S.map = map;
     map.touchZoomRotate.disableRotation();
     map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "bottom-left");
     map.addControl(new maplibregl.ScaleControl({ maxWidth: 96, unit: "metric" }), "bottom-left");
     map.addControl(new maplibregl.AttributionControl({ compact: true }), "bottom-right");
 
-    map.on("load", () => {
-      S.mapReady = true;
-      addOverlayLayers(map);
-      renderArea();
-      renderPick();
-      if (S.result) {
-        renderRoutes();
-        S.lastSnapIdx = -2;
-        S.lastPoseKey = "";
-        frame(S.t, true);
-      }
-      applyLayerVisibility();
-      if (S.activeMap) fitActiveMap(false);
-      updateCursor(null);
-    });
-
-    map.on("error", (e) => {
-      const err = e && e.error ? e.error : {};
-      const blob = `${err.message || ""} ${err.url || ""}`;
-      if (e.sourceId === "basemap" || /cartocdn/.test(blob)) {
-        S.basemapErrors += 1;
-        if (!S.basemapOk && S.basemapErrors >= 3) dom.basemapNote.classList.remove("hidden");
-      } else if (err.message) {
-        console.warn("[map]", err.message);
-      }
-    });
+    // Overlays are (re)attached on every style load, so they survive the Esri fallback swap.
+    map.on("style.load", () => onStyleReady(map));
+    map.on("load", () => onStyleReady(map));
+    map.on("error", onMapError);
 
     map.on("data", (e) => {
-      if (!S.basemapOk && e.sourceId === "basemap" && e.tile) {
+      if (e.dataType !== "source" || !e.tile || !e.sourceId) return;
+      if (e.sourceId === "sat") {
+        S.satOk = true;
+        if (dom.basemapNote.dataset.kind === "sat") hideBasemapNote();
+        return;
+      }
+      if (!S.basemapOk && !NON_BASEMAP_SOURCES.has(e.sourceId)) {
         S.basemapOk = true;
-        dom.basemapNote.classList.add("hidden");
+        if (dom.basemapNote.dataset.kind !== "sat") hideBasemapNote();
       }
     });
 
@@ -3018,11 +3255,119 @@
     map.on("mouseout", () => updateCursor(null));
     map.on("zoomend", () => updateCursor(null, true));
 
-    S.map = map;
+    S.styleTimer = setTimeout(() => {
+      if (!S.styleSeen) switchToFallbackBasemap("style timeout");
+    }, BASEMAP.styleTimeoutMs);
+    armBasemapNoteTimer();
+  }
 
-    setTimeout(() => {
-      if (!S.basemapOk && S.mapReady) dom.basemapNote.classList.remove("hidden");
+  function onStyleReady(map) {
+    S.styleSeen = true;
+    clearTimeout(S.styleTimer);
+    try {
+      ensureOverlayLayers(map);
+    } catch (err) {
+      console.warn("[map] overlay setup failed", err);
+      return;
+    }
+    S.mapReady = true;
+    renderArea();
+    renderPick();
+    if (S.result) {
+      renderRoutes();
+      S.lastSnapIdx = -2;
+      S.lastPoseKey = "";
+      frame(S.t, true);
+    }
+    applyLayerVisibility();
+    applyBasemapMode();
+    if (!S.initialFitDone) {
+      S.initialFitDone = true;
+      if (S.result) fitView();
+      else if (S.activeMap) fitActiveMap(false);
+    }
+    updateCursor(null);
+  }
+
+  function onMapError(e) {
+    const err = (e && e.error) || {};
+    const blob = `${err.message || ""} ${err.url || ""}`;
+    // Anything failing before the first style.load is the OpenFreeMap style itself.
+    if (!S.styleSeen && S.basemapKind === "vector") {
+      switchToFallbackBasemap(err.message || "style error");
+      return;
+    }
+    const sid = e && e.sourceId;
+    if (sid === "sat" || /World_Imagery/.test(blob)) {
+      S.satErrors += 1;
+      if (S.basemap === "sat" && !S.satOk && S.satErrors >= 3) showBasemapNote("Satellite imagery unreachable", "sat");
+      return;
+    }
+    if ((sid && !NON_BASEMAP_SOURCES.has(sid)) || /openfreemap|arcgisonline/.test(blob)) {
+      S.basemapErrors += 1;
+      if (S.basemapOk) return;
+      if (S.basemapKind === "vector" && S.basemapErrors >= 6) switchToFallbackBasemap("vector tiles unreachable");
+      else if (S.basemapKind === "raster" && S.basemapErrors >= 3) showBasemapNote("Basemap tiles unreachable — graticule fallback");
+      return;
+    }
+    if (err.message) console.warn("[map]", err.message);
+  }
+
+  function switchToFallbackBasemap(reason) {
+    if (!S.map || S.basemapKind === "raster") return;
+    console.warn(`[map] OpenFreeMap basemap unavailable (${reason}); falling back to Esri Dark Gray Canvas.`);
+    S.basemapKind = "raster";
+    S.basemapOk = false;
+    S.basemapErrors = 0;
+    clearTimeout(S.styleTimer);
+    // Full swap; style.load -> onStyleReady() re-attaches every DRIFTGEIST source/layer from state.
+    S.map.setStyle(buildFallbackStyle(), { diff: false });
+    armBasemapNoteTimer();
+  }
+
+  function armBasemapNoteTimer() {
+    clearTimeout(S.noteTimer);
+    S.noteTimer = setTimeout(() => {
+      if (S.basemapOk) return;
+      if (S.basemapKind === "vector") switchToFallbackBasemap("no vector tiles");
+      else showBasemapNote("Basemap tiles unreachable — graticule fallback");
     }, 9000);
+  }
+
+  function showBasemapNote(text, kind = "base") {
+    dom.basemapNote.textContent = text;
+    dom.basemapNote.dataset.kind = kind;
+    dom.basemapNote.classList.remove("hidden");
+  }
+
+  function hideBasemapNote() {
+    dom.basemapNote.classList.add("hidden");
+    delete dom.basemapNote.dataset.kind;
+  }
+
+  function loadBasemapPref() {
+    try {
+      return window.localStorage.getItem(BASEMAP_PREF_KEY) === "sat" ? "sat" : "dark";
+    } catch {
+      return "dark";
+    }
+  }
+
+  function setBasemap(mode) {
+    S.basemap = mode === "sat" ? "sat" : "dark";
+    try {
+      window.localStorage.setItem(BASEMAP_PREF_KEY, S.basemap);
+    } catch {
+      /* storage unavailable — preference is session-only */
+    }
+    applyBasemapMode();
+  }
+
+  function applyBasemapMode() {
+    setSeg(dom.basemapGroup, "basemap", S.basemap);
+    if (S.basemap === "dark" && dom.basemapNote.dataset.kind === "sat") hideBasemapNote();
+    if (!S.mapReady || !S.map || !S.map.getLayer("sat")) return;
+    S.map.setLayoutProperty("sat", "visibility", S.basemap === "sat" ? "visible" : "none");
   }
 
   let lastCursorLL = null;
@@ -3119,7 +3464,7 @@
     }
 
     if (hasGT()) {
-      const g = res.ground_truth.geojson_coords;
+      const g = S.gt;
       setData("gt", fc([lineF(g, { kind: "gt" }), pointF(g[g.length - 1], { kind: "gt_end" })]));
     } else {
       setData("gt", fc());
@@ -3191,20 +3536,31 @@
     vis(["pick-fill", "pick-line", "pick-pt"], dom.lyrPin.checked);
   }
 
-  function fitPadding() {
+  // pad: uniform padding (px) for result framing; omitted -> legacy area-framing padding.
+  function fitPadding(pad) {
     const el = dom.mapEl;
     const w = el.clientWidth || 800;
     const h = el.clientHeight || 500;
     const hudOn = !dom.mapHud.classList.contains("hidden");
-    const left = hudOn && w > 700 ? 296 : 36;
-    const vert = h > 260 ? 44 : 16;
-    return { top: vert, bottom: vert, left, right: 36 };
+    const side = isNum(pad) ? (w > 3 * pad ? pad : 16) : 36;
+    const vert = isNum(pad) ? (h > 3 * pad ? pad : 16) : h > 260 ? 44 : 16;
+    const p = { top: vert, bottom: vert, left: side, right: side };
+    // Keep the route clear of the top-left HUD card: beside it on wide maps, below it on narrow ones.
+    if (hudOn) {
+      if (w > 700) {
+        p.left = Math.max(side, 296);
+      } else if (isNum(pad)) {
+        const clearTop = dom.mapHud.offsetTop + dom.mapHud.offsetHeight + 12;
+        if (h - clearTop - vert >= 160) p.top = Math.max(vert, clearTop);
+      }
+    }
+    return p;
   }
 
   function fitLngLatBounds(minLon, minLat, maxLon, maxLat, opts = {}) {
     if (!S.mapReady) return;
     if (![minLon, minLat, maxLon, maxLat].every(Number.isFinite)) return;
-    const duration = opts.animate === false ? 0 : 750;
+    const duration = opts.animate === false ? 0 : isNum(opts.duration) ? Number(opts.duration) : 750;
     if (Math.abs(maxLon - minLon) < 1e-6 && Math.abs(maxLat - minLat) < 1e-6) {
       S.map.easeTo({ center: [minLon, minLat], zoom: opts.maxZoom || 15, duration });
       return;
@@ -3215,7 +3571,7 @@
           [minLon, minLat],
           [maxLon, maxLat],
         ],
-        { padding: fitPadding(), maxZoom: opts.maxZoom || 16, duration }
+        { padding: fitPadding(opts.pad), maxZoom: opts.maxZoom || 16, duration }
       );
     } catch (err) {
       console.warn("[map] fitBounds failed", err);
@@ -3255,32 +3611,57 @@
     fitLngLatBounds(S.pick.lon - dLon, S.pick.lat - dLat, S.pick.lon + dLon, S.pick.lat + dLat, { maxZoom: 15 });
   }
 
+  const routeCoords = (c) => (c && Array.isArray(c.geojson_coords) && c.geojson_coords.length >= 2 ? c.geojson_coords : null);
+
   function fitCandidate(rank) {
-    const c = candidates().find((x) => x.rank === rank);
-    if (!c || !Array.isArray(c.geojson_coords) || c.geojson_coords.length < 2) return;
-    const coords = [...c.geojson_coords];
-    if (hasGT()) coords.push(...S.result.ground_truth.geojson_coords);
-    fitCoordList(coords, { maxZoom: 16.5 });
+    const route = routeCoords(candidates().find((x) => x.rank === rank));
+    if (!route) return;
+    fitCoordList(hasGT() ? route.concat(S.gt) : route, { maxZoom: 16.5, pad: RESULT_FIT_PAD, duration: 600 });
+  }
+
+  // What a solved result should be framed on; null -> stay on the active map bbox.
+  //  · OUT_OF_MAP / no candidates      -> null
+  //  · MULTI_MODAL_SYMMETRY (rank #1)  -> every symmetric corridor (+ GT)
+  //  · otherwise                       -> selected (default rank #1) route (+ GT when on this map)
+  function resultFrame() {
+    const cands = candidates();
+    if (!S.result || !cands.length || S.statusKey === "OUT_OF_MAP") return null;
+    const sel = selectedCandidate();
+    const gt = hasGT() ? S.gt : [];
+    if (S.statusKey === "MULTI_MODAL_SYMMETRY" && sel && sel.rank === cands[0].rank && S.symRanks.size) {
+      const coords = [];
+      cands.forEach((c) => {
+        const r = S.symRanks.has(c.rank) ? routeCoords(c) : null;
+        if (r) coords.push(...r);
+      });
+      if (coords.length >= 2) return { coords: coords.concat(gt), maxZoom: 16 };
+    }
+    const route = routeCoords(sel) || cands.map(routeCoords).find(Boolean);
+    return route ? { coords: route.concat(gt), maxZoom: 16.5 } : null;
+  }
+
+  function fitResult(animate = true) {
+    const f = resultFrame();
+    if (!f) {
+      fitActiveMap(animate);
+      return;
+    }
+    fitCoordList(f.coords, { maxZoom: f.maxZoom, pad: RESULT_FIT_PAD, duration: 600, animate });
   }
 
   function fitForNewResult() {
-    // LIVE: frame the search area only — framing the final answer would leak future information.
-    if (isLive()) {
+    // LIVE: frame the search area only until playback reaches the end — framing the final
+    // answer up-front would leak future information. frame() re-fits on reveal.
+    if (isLive() && !S.revealed) {
       fitActiveMap(true);
       return;
     }
-    const coords = [];
-    candidates().forEach((c) => {
-      if (Array.isArray(c.geojson_coords)) coords.push(...c.geojson_coords);
-    });
-    if (hasGT()) coords.push(...S.result.ground_truth.geojson_coords);
-    if (coords.length >= 2) fitCoordList(coords, { maxZoom: 16 });
-    else fitActiveMap(true);
+    fitResult(true);
   }
 
   function fitView() {
-    if (S.result && S.revealed && selectedCandidate()?.geojson_coords?.length >= 2) {
-      fitCandidate(S.selectedRank);
+    if (S.result && S.revealed) {
+      fitResult(true);
     } else if (S.activeMap) {
       fitActiveMap(true);
     } else if (S.pick) {
@@ -3442,6 +3823,7 @@
         if (pose) S.map.easeTo({ center: [pose.lon, pose.lat], zoom: Math.max(S.map.getZoom(), 15), duration: 400 });
       }
     });
+    bindSeg(dom.basemapGroup, "basemap", setBasemap);
     dom.btnFitView.addEventListener("click", fitView);
     dom.btnWorldView.addEventListener("click", () => worldView(true));
 

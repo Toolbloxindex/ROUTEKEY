@@ -1,0 +1,893 @@
+{
+  "speed_estimator": "ground_plane",
+  "drives": [
+    {
+      "drive_id": "2011_09_30_drive_0027",
+      "region": "Karlsruhe, Germany",
+      "duration_sec": 114.8,
+      "city_edges": 20479,
+      "passes": {
+        "P1_GT_YAW_GT_DIST": {
+          "status_v2": "PINPOINT_LOCK",
+          "top_conf": 100.0,
+          "best_rank": 1,
+          "top1_end_err_m": 2.43,
+          "top1_sym_err_m": 2.09,
+          "top1_overlap_pct": 100.0,
+          "top1_strict_pass": true,
+          "best_top5_sym_err_m": 2.1,
+          "total_ms": 612.5
+        },
+        "P2_GT_YAW_BLUR_DIST": {
+          "status_v2": "PINPOINT_LOCK",
+          "top_conf": 100.0,
+          "best_rank": 1,
+          "top1_end_err_m": 6.64,
+          "top1_sym_err_m": 3.07,
+          "top1_overlap_pct": 100.0,
+          "top1_strict_pass": true,
+          "best_top5_sym_err_m": 3.1,
+          "total_ms": 569.6
+        },
+        "P3_BLUR_YAW_GT_DIST": {
+          "status_v2": "PINPOINT_LOCK",
+          "top_conf": 100.0,
+          "best_rank": 1,
+          "top1_end_err_m": 0.74,
+          "top1_sym_err_m": 1.54,
+          "top1_overlap_pct": 100.0,
+          "top1_strict_pass": true,
+          "best_top5_sym_err_m": 1.5,
+          "total_ms": 541.1
+        },
+        "P4_FULL_CLEAN": {
+          "status_v2": "ROAD_IDENTIFIED",
+          "top_conf": 98.4,
+          "best_rank": 1,
+          "top1_end_err_m": 14.75,
+          "top1_sym_err_m": 2.75,
+          "top1_overlap_pct": 100.0,
+          "top1_strict_pass": true,
+          "best_top5_sym_err_m": 2.8,
+          "total_ms": 875.1
+        },
+        "P5_FULL_BLUR35": {
+          "status_v2": "PINPOINT_LOCK",
+          "top_conf": 100.0,
+          "best_rank": 1,
+          "top1_end_err_m": 8.22,
+          "top1_sym_err_m": 3.21,
+          "top1_overlap_pct": 100.0,
+          "top1_strict_pass": true,
+          "best_top5_sym_err_m": 3.2,
+          "total_ms": 1003.2
+        }
+      },
+      "regional_shard_clean": {
+        "shard": "Regierungsbezirk Karlsruhe",
+        "shard_edges": 477406,
+        "status_v2": "PINPOINT_LOCK",
+        "best_rank": 1,
+        "top1_end_err_m": 16.45,
+        "top1_sym_err_m": 3.07,
+        "top1_overlap_pct": 98.7,
+        "retrieval_meta": {
+          "used_3channel": true,
+          "retrieval_ms": 3719.0,
+          "corridors_searched": 10,
+          "junctions_verified": 144,
+          "graph_edges": 477406,
+          "corridor_edges": [
+            14117,
+            8710,
+            3740,
+            9127,
+            5385,
+            14435,
+            6398,
+            11815,
+            6050,
+            6007
+          ],
+          "halo_rings": [
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ]
+        },
+        "pf_ms": 5342.0
+      },
+      "regional_shard_blur35": {
+        "shard": "Regierungsbezirk Karlsruhe",
+        "shard_edges": 477406,
+        "status_v2": "PINPOINT_LOCK",
+        "best_rank": 1,
+        "top1_end_err_m": 7.9,
+        "top1_sym_err_m": 3.22,
+        "top1_overlap_pct": 100.0,
+        "retrieval_meta": {
+          "used_3channel": true,
+          "retrieval_ms": 3178.8,
+          "corridors_searched": 10,
+          "junctions_verified": 89,
+          "graph_edges": 477406,
+          "corridor_edges": [
+            14117,
+            4076,
+            3076,
+            3779,
+            5443,
+            3740,
+            5253,
+            8710,
+            4534,
+            9127
+          ],
+          "halo_rings": [
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ]
+        },
+        "pf_ms": 4512.9
+      },
+      "negative_wrong_country": {
+        "wrong_map": "Luxembourg",
+        "status_v2": "ROAD_IDENTIFIED",
+        "false_pinpoint_lock": false,
+        "top_conf": 72.9,
+        "p_null": 0.2714
+      }
+    },
+    {
+      "drive_id": "2011_10_03_drive_0042",
+      "region": "Karlsruhe, Germany",
+      "duration_sec": 121.2,
+      "city_edges": 13744,
+      "passes": {
+        "P1_GT_YAW_GT_DIST": {
+          "status_v2": "ROAD_IDENTIFIED",
+          "top_conf": 99.3,
+          "best_rank": 1,
+          "top1_end_err_m": 0.68,
+          "top1_sym_err_m": 3.81,
+          "top1_overlap_pct": 100.0,
+          "top1_strict_pass": true,
+          "best_top5_sym_err_m": 3.8,
+          "total_ms": 2555.9
+        },
+        "P2_GT_YAW_BLUR_DIST": {
+          "status_v2": "ROAD_IDENTIFIED",
+          "top_conf": 89.7,
+          "best_rank": null,
+          "top1_end_err_m": 862.26,
+          "top1_sym_err_m": 152.48,
+          "top1_overlap_pct": 48.5,
+          "top1_strict_pass": false,
+          "best_top5_sym_err_m": 152.5,
+          "total_ms": 60.3
+        },
+        "P3_BLUR_YAW_GT_DIST": {
+          "status_v2": "ROAD_IDENTIFIED",
+          "top_conf": 84.7,
+          "best_rank": null,
+          "top1_end_err_m": 273.08,
+          "top1_sym_err_m": 1009.7,
+          "top1_overlap_pct": 10.0,
+          "top1_strict_pass": false,
+          "best_top5_sym_err_m": 178.8,
+          "total_ms": 2966.3
+        },
+        "P4_FULL_CLEAN": {
+          "status_v2": "MULTI_MODAL_SYMMETRY",
+          "top_conf": 32.5,
+          "best_rank": null,
+          "top1_end_err_m": 1964.18,
+          "top1_sym_err_m": 2353.99,
+          "top1_overlap_pct": 0.0,
+          "top1_strict_pass": false,
+          "best_top5_sym_err_m": 1980.8,
+          "total_ms": 513.0
+        },
+        "P5_FULL_BLUR35": {
+          "status_v2": "MULTI_MODAL_SYMMETRY",
+          "top_conf": 35.8,
+          "best_rank": null,
+          "top1_end_err_m": 1794.94,
+          "top1_sym_err_m": 2048.38,
+          "top1_overlap_pct": 0.0,
+          "top1_strict_pass": false,
+          "best_top5_sym_err_m": 581.2,
+          "total_ms": 326.8
+        }
+      },
+      "regional_shard_clean": {
+        "shard": "Regierungsbezirk Karlsruhe",
+        "shard_edges": 477406,
+        "status_v2": "OUT_OF_MAP",
+        "best_rank": null,
+        "top1_end_err_m": 53083.44,
+        "top1_sym_err_m": 52724.5,
+        "top1_overlap_pct": 0.0,
+        "retrieval_meta": {
+          "used_3channel": true,
+          "retrieval_ms": 1535.1,
+          "corridors_searched": 10,
+          "junctions_verified": 48,
+          "graph_edges": 477406,
+          "corridor_edges": [
+            2322,
+            4976,
+            3145,
+            7316,
+            10486,
+            11599,
+            96,
+            6915,
+            9450,
+            6840
+          ],
+          "halo_rings": [
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ]
+        },
+        "pf_ms": 1944.0
+      },
+      "regional_shard_blur35": {
+        "shard": "Regierungsbezirk Karlsruhe",
+        "shard_edges": 477406,
+        "status_v2": "OUT_OF_MAP",
+        "best_rank": null,
+        "top1_end_err_m": 46716.19,
+        "top1_sym_err_m": 45376.54,
+        "top1_overlap_pct": 0.0,
+        "retrieval_meta": {
+          "used_3channel": true,
+          "retrieval_ms": 1586.1,
+          "corridors_searched": 10,
+          "junctions_verified": 48,
+          "graph_edges": 477406,
+          "corridor_edges": [
+            1172,
+            2802,
+            8356,
+            9883,
+            3016,
+            7817,
+            4656,
+            968,
+            3975,
+            11556
+          ],
+          "halo_rings": [
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ]
+        },
+        "pf_ms": 2007.0
+      },
+      "negative_wrong_country": {
+        "wrong_map": "Luxembourg",
+        "status_v2": "OUT_OF_MAP",
+        "false_pinpoint_lock": false,
+        "top_conf": 17.1,
+        "p_null": 0.8143
+      }
+    },
+    {
+      "drive_id": "2011_09_30_drive_0033",
+      "region": "Karlsruhe, Germany",
+      "duration_sec": 165.3,
+      "city_edges": 11866,
+      "passes": {
+        "P1_GT_YAW_GT_DIST": {
+          "status_v2": "PINPOINT_LOCK",
+          "top_conf": 100.0,
+          "best_rank": 1,
+          "top1_end_err_m": 14.06,
+          "top1_sym_err_m": 2.75,
+          "top1_overlap_pct": 100.0,
+          "top1_strict_pass": true,
+          "best_top5_sym_err_m": 2.8,
+          "total_ms": 465.5
+        },
+        "P2_GT_YAW_BLUR_DIST": {
+          "status_v2": "ROAD_IDENTIFIED",
+          "top_conf": 99.8,
+          "best_rank": 1,
+          "top1_end_err_m": 20.27,
+          "top1_sym_err_m": 2.5,
+          "top1_overlap_pct": 100.0,
+          "top1_strict_pass": true,
+          "best_top5_sym_err_m": 2.5,
+          "total_ms": 978.4
+        },
+        "P3_BLUR_YAW_GT_DIST": {
+          "status_v2": "PINPOINT_LOCK",
+          "top_conf": 100.0,
+          "best_rank": 1,
+          "top1_end_err_m": 13.9,
+          "top1_sym_err_m": 2.79,
+          "top1_overlap_pct": 100.0,
+          "top1_strict_pass": true,
+          "best_top5_sym_err_m": 2.8,
+          "total_ms": 1021.8
+        },
+        "P4_FULL_CLEAN": {
+          "status_v2": "ROAD_IDENTIFIED",
+          "top_conf": 96.6,
+          "best_rank": 1,
+          "top1_end_err_m": 22.26,
+          "top1_sym_err_m": 3.31,
+          "top1_overlap_pct": 100.0,
+          "top1_strict_pass": true,
+          "best_top5_sym_err_m": 3.3,
+          "total_ms": 1320.0
+        },
+        "P5_FULL_BLUR35": {
+          "status_v2": "OUT_OF_MAP",
+          "top_conf": 17.4,
+          "best_rank": 1,
+          "top1_end_err_m": 7.26,
+          "top1_sym_err_m": 3.01,
+          "top1_overlap_pct": 100.0,
+          "top1_strict_pass": true,
+          "best_top5_sym_err_m": 3.0,
+          "total_ms": 3466.5
+        }
+      },
+      "regional_shard_clean": {
+        "shard": "Regierungsbezirk Karlsruhe",
+        "shard_edges": 477406,
+        "status_v2": "ROAD_IDENTIFIED",
+        "best_rank": 1,
+        "top1_end_err_m": 21.53,
+        "top1_sym_err_m": 2.66,
+        "top1_overlap_pct": 100.0,
+        "retrieval_meta": {
+          "used_3channel": true,
+          "retrieval_ms": 3610.7,
+          "corridors_searched": 10,
+          "junctions_verified": 5,
+          "graph_edges": 477406,
+          "corridor_edges": [
+            15656,
+            15984,
+            15405,
+            13797,
+            15995,
+            6182,
+            9253,
+            15983,
+            4701,
+            8866
+          ],
+          "halo_rings": [
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2
+          ]
+        },
+        "pf_ms": 5420.4
+      },
+      "regional_shard_blur35": {
+        "shard": "Regierungsbezirk Karlsruhe",
+        "shard_edges": 477406,
+        "status_v2": "OUT_OF_MAP",
+        "best_rank": null,
+        "top1_end_err_m": 18970.84,
+        "top1_sym_err_m": 18361.94,
+        "top1_overlap_pct": 0.0,
+        "retrieval_meta": {
+          "used_3channel": true,
+          "retrieval_ms": 3354.9,
+          "corridors_searched": 10,
+          "junctions_verified": 28,
+          "graph_edges": 477406,
+          "corridor_edges": [
+            15983,
+            13956,
+            15994,
+            15732,
+            15983,
+            6367,
+            6668,
+            15405,
+            15990,
+            15981
+          ],
+          "halo_rings": [
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2
+          ]
+        },
+        "pf_ms": 4501.1
+      },
+      "negative_wrong_country": {
+        "wrong_map": "Luxembourg",
+        "status_v2": "OUT_OF_MAP",
+        "false_pinpoint_lock": false,
+        "top_conf": 0.0,
+        "p_null": 1.0
+      }
+    },
+    {
+      "drive_id": "2011_09_30_drive_0034",
+      "region": "Karlsruhe, Germany",
+      "duration_sec": 126.9,
+      "city_edges": 11836,
+      "passes": {
+        "P1_GT_YAW_GT_DIST": {
+          "status_v2": "PINPOINT_LOCK",
+          "top_conf": 99.7,
+          "best_rank": 1,
+          "top1_end_err_m": 2.09,
+          "top1_sym_err_m": 3.04,
+          "top1_overlap_pct": 100.0,
+          "top1_strict_pass": true,
+          "best_top5_sym_err_m": 3.0,
+          "total_ms": 1245.4
+        },
+        "P2_GT_YAW_BLUR_DIST": {
+          "status_v2": "PINPOINT_LOCK",
+          "top_conf": 99.6,
+          "best_rank": 1,
+          "top1_end_err_m": 6.06,
+          "top1_sym_err_m": 2.77,
+          "top1_overlap_pct": 100.0,
+          "top1_strict_pass": true,
+          "best_top5_sym_err_m": 2.8,
+          "total_ms": 1060.4
+        },
+        "P3_BLUR_YAW_GT_DIST": {
+          "status_v2": "PINPOINT_LOCK",
+          "top_conf": 99.9,
+          "best_rank": 1,
+          "top1_end_err_m": 2.63,
+          "top1_sym_err_m": 3.31,
+          "top1_overlap_pct": 100.0,
+          "top1_strict_pass": true,
+          "best_top5_sym_err_m": 3.3,
+          "total_ms": 1319.1
+        },
+        "P4_FULL_CLEAN": {
+          "status_v2": "PINPOINT_LOCK",
+          "top_conf": 99.6,
+          "best_rank": 1,
+          "top1_end_err_m": 20.97,
+          "top1_sym_err_m": 3.0,
+          "top1_overlap_pct": 100.0,
+          "top1_strict_pass": true,
+          "best_top5_sym_err_m": 3.0,
+          "total_ms": 1582.7
+        },
+        "P5_FULL_BLUR35": {
+          "status_v2": "PINPOINT_LOCK",
+          "top_conf": 99.6,
+          "best_rank": 1,
+          "top1_end_err_m": 11.35,
+          "top1_sym_err_m": 2.92,
+          "top1_overlap_pct": 100.0,
+          "top1_strict_pass": true,
+          "best_top5_sym_err_m": 2.9,
+          "total_ms": 1207.3
+        }
+      },
+      "regional_shard_clean": {
+        "shard": "Regierungsbezirk Karlsruhe",
+        "shard_edges": 477406,
+        "status_v2": "PINPOINT_LOCK",
+        "best_rank": 1,
+        "top1_end_err_m": 21.08,
+        "top1_sym_err_m": 2.99,
+        "top1_overlap_pct": 100.0,
+        "retrieval_meta": {
+          "used_3channel": true,
+          "retrieval_ms": 3442.8,
+          "corridors_searched": 10,
+          "junctions_verified": 128,
+          "graph_edges": 477406,
+          "corridor_edges": [
+            8666,
+            5310,
+            7890,
+            3841,
+            1586,
+            796,
+            3053,
+            2511,
+            4962,
+            843
+          ],
+          "halo_rings": [
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ]
+        },
+        "pf_ms": 5281.8
+      },
+      "regional_shard_blur35": {
+        "shard": "Regierungsbezirk Karlsruhe",
+        "shard_edges": 477406,
+        "status_v2": "PINPOINT_LOCK",
+        "best_rank": 1,
+        "top1_end_err_m": 11.55,
+        "top1_sym_err_m": 2.9,
+        "top1_overlap_pct": 100.0,
+        "retrieval_meta": {
+          "used_3channel": true,
+          "retrieval_ms": 4580.8,
+          "corridors_searched": 10,
+          "junctions_verified": 102,
+          "graph_edges": 477406,
+          "corridor_edges": [
+            1675,
+            4962,
+            5435,
+            1995,
+            3841,
+            2333,
+            3379,
+            3447,
+            3757,
+            9158
+          ],
+          "halo_rings": [
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ]
+        },
+        "pf_ms": 6113.0
+      },
+      "negative_wrong_country": {
+        "wrong_map": "Luxembourg",
+        "status_v2": "MULTI_MODAL_SYMMETRY",
+        "false_pinpoint_lock": false,
+        "top_conf": 36.4,
+        "p_null": 0.0168
+      }
+    },
+    {
+      "drive_id": "comma2k19_sf_2018_07_29_s3_4",
+      "region": "San Francisco, CA, USA",
+      "duration_sec": 119.9,
+      "city_edges": 19139,
+      "passes": {
+        "P1_GT_YAW_GT_DIST": {
+          "status_v2": "ROAD_IDENTIFIED",
+          "top_conf": 78.3,
+          "best_rank": 1,
+          "top1_end_err_m": 1.6,
+          "top1_sym_err_m": 3.1,
+          "top1_overlap_pct": 100.0,
+          "top1_strict_pass": true,
+          "best_top5_sym_err_m": 3.1,
+          "total_ms": 1082.0
+        },
+        "P2_GT_YAW_BLUR_DIST": {
+          "status_v2": "ROAD_IDENTIFIED",
+          "top_conf": 72.9,
+          "best_rank": null,
+          "top1_end_err_m": 2822.73,
+          "top1_sym_err_m": 2408.08,
+          "top1_overlap_pct": 0.0,
+          "top1_strict_pass": false,
+          "best_top5_sym_err_m": 2408.1,
+          "total_ms": 521.5
+        },
+        "P3_BLUR_YAW_GT_DIST": {
+          "status_v2": "MULTI_MODAL_SYMMETRY",
+          "top_conf": 60.1,
+          "best_rank": null,
+          "top1_end_err_m": 2292.17,
+          "top1_sym_err_m": 1797.15,
+          "top1_overlap_pct": 0.0,
+          "top1_strict_pass": false,
+          "best_top5_sym_err_m": 997.5,
+          "total_ms": 2313.9
+        },
+        "P4_FULL_CLEAN": {
+          "status_v2": "ROAD_IDENTIFIED",
+          "top_conf": 71.3,
+          "best_rank": null,
+          "top1_end_err_m": 4035.58,
+          "top1_sym_err_m": 3736.14,
+          "top1_overlap_pct": 0.0,
+          "top1_strict_pass": false,
+          "best_top5_sym_err_m": 1988.8,
+          "total_ms": 842.2
+        },
+        "P5_FULL_BLUR35": {
+          "status_v2": "ROAD_IDENTIFIED",
+          "top_conf": 73.7,
+          "best_rank": null,
+          "top1_end_err_m": 4080.75,
+          "top1_sym_err_m": 3724.81,
+          "top1_overlap_pct": 0.0,
+          "top1_strict_pass": false,
+          "best_top5_sym_err_m": 2241.5,
+          "total_ms": 623.3
+        }
+      },
+      "negative_wrong_country": {
+        "wrong_map": "Luxembourg",
+        "status_v2": "OUT_OF_MAP",
+        "false_pinpoint_lock": false,
+        "top_conf": 8.8,
+        "p_null": 0.819
+      }
+    },
+    {
+      "drive_id": "comma2k19_dc_2018_08_17_s12_13",
+      "region": "Daly City, CA, USA",
+      "duration_sec": 119.9,
+      "city_edges": 17925,
+      "passes": {
+        "P1_GT_YAW_GT_DIST": {
+          "status_v2": "ROAD_IDENTIFIED",
+          "top_conf": 89.5,
+          "best_rank": 1,
+          "top1_end_err_m": 1.88,
+          "top1_sym_err_m": 2.45,
+          "top1_overlap_pct": 100.0,
+          "top1_strict_pass": true,
+          "best_top5_sym_err_m": 2.5,
+          "total_ms": 1508.2
+        },
+        "P2_GT_YAW_BLUR_DIST": {
+          "status_v2": "PINPOINT_LOCK",
+          "top_conf": 99.7,
+          "best_rank": 1,
+          "top1_end_err_m": 39.57,
+          "top1_sym_err_m": 3.83,
+          "top1_overlap_pct": 97.9,
+          "top1_strict_pass": false,
+          "best_top5_sym_err_m": 3.8,
+          "total_ms": 1007.9
+        },
+        "P3_BLUR_YAW_GT_DIST": {
+          "status_v2": "ROAD_IDENTIFIED",
+          "top_conf": 90.9,
+          "best_rank": null,
+          "top1_end_err_m": 4090.18,
+          "top1_sym_err_m": 3043.35,
+          "top1_overlap_pct": 0.0,
+          "top1_strict_pass": false,
+          "best_top5_sym_err_m": 1197.8,
+          "total_ms": 1937.1
+        },
+        "P4_FULL_CLEAN": {
+          "status_v2": "MULTI_MODAL_SYMMETRY",
+          "top_conf": 70.9,
+          "best_rank": null,
+          "top1_end_err_m": 2864.23,
+          "top1_sym_err_m": 3026.57,
+          "top1_overlap_pct": 0.0,
+          "top1_strict_pass": false,
+          "best_top5_sym_err_m": 3026.6,
+          "total_ms": 1489.5
+        },
+        "P5_FULL_BLUR35": {
+          "status_v2": "ROAD_IDENTIFIED",
+          "top_conf": 79.9,
+          "best_rank": null,
+          "top1_end_err_m": 4314.77,
+          "top1_sym_err_m": 4641.52,
+          "top1_overlap_pct": 0.0,
+          "top1_strict_pass": false,
+          "best_top5_sym_err_m": 1468.6,
+          "total_ms": 1599.4
+        }
+      },
+      "negative_wrong_country": {
+        "wrong_map": "Luxembourg",
+        "status_v2": "SEARCHING",
+        "false_pinpoint_lock": false,
+        "top_conf": 68.9,
+        "p_null": 0.1757
+      }
+    },
+    {
+      "drive_id": "uk_cheshire_125301_002",
+      "region": "Cheshire, United Kingdom",
+      "duration_sec": 180.0,
+      "city_edges": 17851,
+      "passes": {
+        "P1_GT_YAW_GT_DIST": {
+          "status_v2": "ROAD_IDENTIFIED",
+          "top_conf": 90.6,
+          "best_rank": 1,
+          "top1_end_err_m": 4.4,
+          "top1_sym_err_m": 3.91,
+          "top1_overlap_pct": 100.0,
+          "top1_strict_pass": true,
+          "best_top5_sym_err_m": 3.9,
+          "total_ms": 776.6
+        },
+        "P2_GT_YAW_BLUR_DIST": {
+          "status_v2": "ROAD_IDENTIFIED",
+          "top_conf": 94.9,
+          "best_rank": null,
+          "top1_end_err_m": 4391.63,
+          "top1_sym_err_m": 3405.41,
+          "top1_overlap_pct": 0.0,
+          "top1_strict_pass": false,
+          "best_top5_sym_err_m": 1258.3,
+          "total_ms": 1153.5
+        },
+        "P3_BLUR_YAW_GT_DIST": {
+          "status_v2": "ROAD_IDENTIFIED",
+          "top_conf": 82.4,
+          "best_rank": 1,
+          "top1_end_err_m": 22.8,
+          "top1_sym_err_m": 4.3,
+          "top1_overlap_pct": 98.8,
+          "top1_strict_pass": true,
+          "best_top5_sym_err_m": 4.3,
+          "total_ms": 2139.2
+        },
+        "P4_FULL_CLEAN": {
+          "status_v2": "ROAD_IDENTIFIED",
+          "top_conf": 78.8,
+          "best_rank": null,
+          "top1_end_err_m": 143.9,
+          "top1_sym_err_m": 7.39,
+          "top1_overlap_pct": 91.4,
+          "top1_strict_pass": false,
+          "best_top5_sym_err_m": 7.4,
+          "total_ms": 2329.0
+        },
+        "P5_FULL_BLUR35": {
+          "status_v2": "ROAD_IDENTIFIED",
+          "top_conf": 73.4,
+          "best_rank": null,
+          "top1_end_err_m": 97.47,
+          "top1_sym_err_m": 5.66,
+          "top1_overlap_pct": 93.9,
+          "top1_strict_pass": false,
+          "best_top5_sym_err_m": 5.7,
+          "total_ms": 2085.2
+        }
+      },
+      "negative_wrong_country": {
+        "wrong_map": "Luxembourg",
+        "status_v2": "MULTI_MODAL_SYMMETRY",
+        "false_pinpoint_lock": false,
+        "top_conf": 28.2,
+        "p_null": 0.0193
+      }
+    },
+    {
+      "drive_id": "uk_cheshire_130801_007",
+      "region": "Cheshire, United Kingdom",
+      "duration_sec": 180.0,
+      "city_edges": 9494,
+      "passes": {
+        "P1_GT_YAW_GT_DIST": {
+          "status_v2": "ROAD_IDENTIFIED",
+          "top_conf": 97.7,
+          "best_rank": 1,
+          "top1_end_err_m": 6.03,
+          "top1_sym_err_m": 5.88,
+          "top1_overlap_pct": 100.0,
+          "top1_strict_pass": true,
+          "best_top5_sym_err_m": 5.9,
+          "total_ms": 822.2
+        },
+        "P2_GT_YAW_BLUR_DIST": {
+          "status_v2": "ROAD_IDENTIFIED",
+          "top_conf": 71.6,
+          "best_rank": null,
+          "top1_end_err_m": 4835.37,
+          "top1_sym_err_m": 5106.1,
+          "top1_overlap_pct": 0.0,
+          "top1_strict_pass": false,
+          "best_top5_sym_err_m": 4056.1,
+          "total_ms": 959.6
+        },
+        "P3_BLUR_YAW_GT_DIST": {
+          "status_v2": "OUT_OF_MAP",
+          "top_conf": 36.0,
+          "best_rank": null,
+          "top1_end_err_m": 5234.57,
+          "top1_sym_err_m": 5679.59,
+          "top1_overlap_pct": 0.0,
+          "top1_strict_pass": false,
+          "best_top5_sym_err_m": 2421.7,
+          "total_ms": 674.9
+        },
+        "P4_FULL_CLEAN": {
+          "status_v2": "ROAD_IDENTIFIED",
+          "top_conf": 96.8,
+          "best_rank": null,
+          "top1_end_err_m": 2047.99,
+          "top1_sym_err_m": 1646.0,
+          "top1_overlap_pct": 0.0,
+          "top1_strict_pass": false,
+          "best_top5_sym_err_m": 1646.0,
+          "total_ms": 538.7
+        },
+        "P5_FULL_BLUR35": {
+          "status_v2": "ROAD_IDENTIFIED",
+          "top_conf": 85.1,
+          "best_rank": null,
+          "top1_end_err_m": 4792.22,
+          "top1_sym_err_m": 5156.16,
+          "top1_overlap_pct": 0.0,
+          "top1_strict_pass": false,
+          "best_top5_sym_err_m": 2180.0,
+          "total_ms": 355.7
+        }
+      },
+      "negative_wrong_country": {
+        "wrong_map": "Luxembourg",
+        "status_v2": "MULTI_MODAL_SYMMETRY",
+        "false_pinpoint_lock": false,
+        "top_conf": 29.6,
+        "p_null": 0.0591
+      }
+    }
+  ]
+}

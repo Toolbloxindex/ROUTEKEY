@@ -59,6 +59,7 @@ from driftgeist.osm_graph import (
     DEFAULT_CACHE_DIR,
     RoadGraph,
     geocode_place,
+    latlon_to_enu,
     load_or_fetch_city_graph,
 )
 from driftgeist.video_vo import FOV_PRESETS, extract_video_motion
@@ -463,6 +464,17 @@ class StoragePruneRequest(BaseModel):
     max_total_mb: float = Field(default=1024.0, ge=50.0, le=8192.0)
 
 
+class RunSampleRequest(BaseModel):
+    drive_id: str = Field(..., min_length=1, max_length=120)
+    privacy_blur: bool = True
+    blur_ksize: int = Field(default=35, ge=25, le=99)
+    fov_preset: str = Field(default="auto")
+    max_duration_sec: float = Field(default=180.0, ge=10.0, le=300.0)
+    inference_mode: str = Field(default="offline")
+    speed_estimator: str = Field(default="ground_plane")
+    driving_side_clue: str = Field(default="auto")
+
+
 @app.get("/api/status")
 async def api_status() -> dict[str, Any]:
     sys_info = _get_system_info()
@@ -721,6 +733,7 @@ def _run_locate_video_sync(
     driving_side_clue: str,
     job_dir: Path,
     delete_raw_after: bool = True,
+    hfov_deg: float | None = None,
 ) -> tuple[dict[str, Any], Path]:
     ksize = max(25, int(blur_ksize)) if privacy_blur else 0
     if ksize > 0 and ksize % 2 == 0:
@@ -730,6 +743,7 @@ def _run_locate_video_sync(
         vo = extract_video_motion(
             video_path=str(input_path),
             fov_preset=fov_preset,
+            hfov_deg=hfov_deg,
             privacy_blur=privacy_blur,
             blur_ksize=ksize or 35,
             target_fps=8.0,
@@ -892,6 +906,133 @@ async def api_benchmark_samples() -> dict[str, Any]:
         return {"samples": samples}
     except Exception:
         return {"samples": []}
+
+
+@app.post("/api/benchmarks/run-sample")
+async def api_benchmark_run_sample(req: RunSampleRequest) -> dict[str, Any]:
+    """Run a local manifest benchmark clip in 1 click (with fail-closed privacy blur & GT evaluation)."""
+    if not BENCHMARKS_MANIFEST.exists():
+        raise HTTPException(status_code=404, detail="Benchmark manifest not found.")
+    try:
+        manifest = json.loads(BENCHMARKS_MANIFEST.read_text(encoding="utf-8"))
+        samples = manifest.get("clips") or manifest.get("samples") or []
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to read benchmark manifest: {exc}") from exc
+
+    clip = next((s for s in samples if str(s.get("drive_id", "")) == req.drive_id), None)
+    if clip is None:
+        raise HTTPException(status_code=404, detail=f"Reference clip '{req.drive_id}' not found.")
+
+    data_root = BENCHMARKS_MANIFEST.parent.resolve()
+    v_rel = clip.get("video_file") or clip.get("video_path")
+    if not v_rel:
+        raise HTTPException(status_code=404, detail="Clip video path missing.")
+    vpath = (data_root / str(v_rel)).resolve()
+    if data_root not in vpath.parents or not vpath.is_file():
+        raise HTTPException(status_code=404, detail="Reference clip video file missing on host.")
+
+    graph = await _ensure_active_graph()
+
+    job_id = uuid.uuid4().hex[:12]
+    job_dir = JOBS_CACHE_DIR / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    preview_path = job_dir / "preview.mp4"
+
+    ds_clue = req.driving_side_clue.strip()
+    if ds_clue.lower() == "auto" and clip.get("driving_side") in ("RHT", "LHT"):
+        ds_clue = str(clip["driving_side"])
+    hfov_override = None
+    if req.fov_preset.strip().lower() == "auto":
+        raw_fov = clip.get("hfov_deg") or clip.get("hfov_deg_approx")
+        if raw_fov is not None:
+            hfov_override = float(raw_fov)
+
+    try:
+        payload, served_path = await asyncio.to_thread(
+            _run_locate_video_sync,
+            graph,
+            vpath,
+            preview_path,
+            bool(req.privacy_blur),
+            int(req.blur_ksize),
+            str(req.fov_preset),
+            float(req.max_duration_sec),
+            str(req.inference_mode),
+            str(req.speed_estimator),
+            ds_clue,
+            job_dir,
+            False,  # NEVER delete local benchmark source video!
+            hfov_override,
+        )
+    except ValueError as exc:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Sample benchmark run failed for drive_id=%s", req.drive_id)
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise HTTPException(status_code=500, detail=f"Sample run failed: {exc}") from exc
+
+    job_meta = {
+        "job_id": job_id,
+        "original_filename": vpath.name,
+        "served_file": served_path.name,
+        "privacy_blur": bool(req.privacy_blur),
+    }
+    (job_dir / "job.json").write_text(json.dumps(job_meta), encoding="utf-8")
+
+    # Attach optional Ground-Truth polyline + symmetric evaluation scorecard if clip has GT
+    gt_geojson_coords: list[list[float]] | None = None
+    gt_in_active_map: bool | None = None
+    evaluation: dict[str, Any] | None = None
+    if clip.get("has_gt") and clip.get("gt_file"):
+        gt_path = (data_root / str(clip["gt_file"])).resolve()
+        if data_root in gt_path.parents and gt_path.is_file():
+            try:
+                gt = json.loads(gt_path.read_text(encoding="utf-8"))
+                gt_lat = np.asarray(gt["lat"], dtype=np.float64)
+                gt_lon = np.asarray(gt["lon"], dtype=np.float64)
+                step_sub = max(1, len(gt_lat) // 240)
+                gt_geojson_coords = [
+                    [round(float(lo), 6), round(float(la), 6)]
+                    for lo, la in zip(gt_lon[::step_sub], gt_lat[::step_sub])
+                ]
+                s_lat, w_lon, n_lat, e_lon = graph.bbox
+                mid_lat, mid_lon = float(np.mean(gt_lat)), float(np.mean(gt_lon))
+                gt_in_active_map = bool(s_lat <= mid_lat <= n_lat and w_lon <= mid_lon <= e_lon)
+                cands = payload.get("candidates") or []
+                if gt_in_active_map and cands:
+                    gt_x, gt_y = latlon_to_enu(gt_lat, gt_lon, graph.origin_lat, graph.origin_lon)
+                    ev1 = evaluate_route_match_error(graph, gt_x, gt_y, cands[0])
+                    best_rank = None
+                    best_top3 = ev1["symmetric_route_error_m"]
+                    for c in cands[:3]:
+                        evc = evaluate_route_match_error(graph, gt_x, gt_y, c)
+                        best_top3 = min(best_top3, evc["symmetric_route_error_m"])
+                        if best_rank is None and (
+                            evc["strict_pass"]
+                            or (evc["endpoint_error_m"] <= 45.0 and evc["directed_overlap_pct"] >= 80.0)
+                        ):
+                            best_rank = int(c["rank"])
+                    evaluation = {
+                        **ev1,
+                        "best_top3_mean_error_m": round(float(best_top3), 2),
+                        "best_matching_rank": best_rank,
+                    }
+            except Exception as exc:
+                logger.warning("GT overlay attachment skipped for %s: %s", req.drive_id, exc)
+
+    payload["job_id"] = job_id
+    payload["video_url"] = f"/api/video/{job_id}"
+    payload["filename"] = vpath.name
+    payload["sample_drive_id"] = req.drive_id
+    payload["sample_region"] = clip.get("region")
+    if gt_geojson_coords is not None:
+        payload["gt_geojson_coords"] = gt_geojson_coords
+    if gt_in_active_map is not None:
+        payload["gt_in_active_map"] = gt_in_active_map
+    if evaluation is not None:
+        payload["evaluation"] = evaluation
+    return payload
 
 
 @app.get("/api/video/{job_id}")

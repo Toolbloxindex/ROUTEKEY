@@ -345,12 +345,31 @@
               <div class="video-meta mono" id="videoMeta">—</div>
             </div>
 
+            <div class="scorecard scorecard-compact hidden" id="videoScorecard" aria-label="Ground-truth verification">
+              <div class="scorecard-head">
+                <span>Ground-truth verification</span>
+                <span class="mono" id="vsDrive">—</span>
+              </div>
+              <dl class="kv-grid kv-grid-3" id="vsGrid">
+                <div class="kv"><dt>Endpoint</dt><dd class="mono" id="vsEndpoint">—</dd></div>
+                <div class="kv"><dt>Symmetric</dt><dd class="mono" id="vsSymmetric">—</dd></div>
+                <div class="kv"><dt>Overlap</dt><dd class="mono" id="vsOverlap">—</dd></div>
+                <div class="kv"><dt>Rank</dt><dd class="mono" id="vsRank">—</dd></div>
+                <div class="kv"><dt>Strict</dt><dd class="mono" id="vsPass">—</dd></div>
+                <div class="kv"><dt>Best top-3</dt><dd class="mono" id="vsTop3">—</dd></div>
+              </dl>
+              <div class="vs-note hidden" id="vsNote">
+                <span>GT outside active map (out-of-map control)</span>
+                <span class="mono" id="vsVerdict">—</span>
+              </div>
+            </div>
+
             <details class="ref-clips" id="refClips">
               <summary>
                 <span>Reference clips</span>
                 <span class="mono" id="refClipCount">—</span>
               </summary>
-              <p class="hint hint-tight">Local ground-truth benchmark set. Selecting a clip sets the clue, driving side and FOV; choose the matching file above.</p>
+              <p class="hint hint-tight">Local ground-truth set. Click a clip to set clue, driving side and FOV; <b>Run</b> solves it on the active map.</p>
               <ul class="ref-list" id="refClipList"></ul>
             </details>
           </div>
@@ -427,15 +446,19 @@
            ================================================================== -->
       <section class="center" aria-label="Map viewport and diagnostics">
         <div class="map-toolbar" role="toolbar" aria-label="Map layers">
-          <span class="tb-label">LAYERS</span>
-          <label class="chip"><input type="checkbox" id="lyrParticles" checked /><span class="chip-box"><i class="sw sw-particles"></i>Particles</span></label>
-          <label class="chip"><input type="checkbox" id="lyrBeacon" checked /><span class="chip-box"><i class="sw sw-beacon"></i>Beacon</span></label>
-          <label class="chip"><input type="checkbox" id="lyrFollow" /><span class="chip-box">Follow</span></label>
-          <label class="chip"><input type="checkbox" id="lyrTop5" checked /><span class="chip-box"><i class="sw sw-alt"></i>Top-5</span></label>
-          <label class="chip"><input type="checkbox" id="lyrGroundTruth" checked /><span class="chip-box"><i class="sw sw-gt"></i>Ground Truth</span></label>
-          <label class="chip"><input type="checkbox" id="lyrBbox" checked /><span class="chip-box"><i class="sw sw-bbox"></i>Search Area BBox</span></label>
-          <label class="chip"><input type="checkbox" id="lyrPin" checked /><span class="chip-box"><i class="sw sw-pin"></i>Pick Pin</span></label>
+          <span class="tb-label tb-layers-label">LAYERS</span>
+          <label class="chip" title="Particle cloud"><input type="checkbox" id="lyrParticles" checked /><span class="chip-box"><i class="sw sw-particles"></i>Particles</span></label>
+          <label class="chip" title="Vehicle beacon and trail"><input type="checkbox" id="lyrBeacon" checked /><span class="chip-box"><i class="sw sw-beacon"></i>Beacon</span></label>
+          <label class="chip" title="Camera follows the beacon during playback"><input type="checkbox" id="lyrFollow" /><span class="chip-box">Follow</span></label>
+          <label class="chip" title="Alternative hypotheses (top-5)"><input type="checkbox" id="lyrTop5" checked /><span class="chip-box"><i class="sw sw-alt"></i>Top-5</span></label>
+          <label class="chip" title="Ground-truth route"><input type="checkbox" id="lyrGroundTruth" aria-label="Ground Truth" checked /><span class="chip-box"><i class="sw sw-gt"></i><span class="lbl-long">Ground Truth</span><span class="lbl-short">GT</span></span></label>
+          <label class="chip" title="Search area bounding box (active map extent)"><input type="checkbox" id="lyrBbox" aria-label="Search Area BBox" checked /><span class="chip-box"><i class="sw sw-bbox"></i>BBox</span></label>
+          <label class="chip" title="Picked clue coordinates and city radius"><input type="checkbox" id="lyrPin" checked /><span class="chip-box"><i class="sw sw-pin"></i>Pick Pin</span></label>
           <span class="tb-spacer"></span>
+          <div class="seg seg-sm basemap-seg" id="basemapGroup" role="group" aria-label="Basemap">
+            <button type="button" class="seg-btn" data-basemap="dark" aria-pressed="true" title="Dark vector basemap (OpenFreeMap)">Dark</button>
+            <button type="button" class="seg-btn" data-basemap="sat" aria-pressed="false" title="Satellite imagery (Esri World Imagery)">Sat</button>
+          </div>
           <button type="button" class="btn btn-icon btn-ghost" id="btnFitView" title="Fit to active map or result" aria-label="Fit to active map or result">
             <svg class="ico ico-14" aria-hidden="true"><use href="#i-fit" /></svg>
           </button>
@@ -614,7 +637,7 @@
                 <span class="cutoff-pin hidden" id="cutoffPin"></span>
                 <span class="cutoff-head-mark" id="cutoffPlayhead"></span>
               </div>
-              <p class="cutoff-caption" id="cutoffCaption">Time at which the posterior collapses to a unique location (spread ≤ 260 m).</p>
+              <p class="cutoff-caption" id="cutoffCaption">Posterior collapse time (spread ≤ 260 m).</p>
             </div>
           </section>
         </div>
