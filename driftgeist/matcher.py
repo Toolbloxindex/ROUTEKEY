@@ -1,20 +1,26 @@
-"""Numba-JIT Turn-Anchored Multi-Scale Beam Search for GPS-free OSM route localization.
+"""DRIFTGEIST v2 Matcher: Parent-Pointer Multi-Anchor Symmetric Bidirectional Beam Search,
+Stage 3 Continuous Monotonic MAP Alignment, Calibrated Spatial Posteriors, and Strict LIVE Causality.
 
-Matches a continuous motion trajectory ``(timestamps, speed_m_s, yaw_rate_rad_s)``
-extracted from uncalibrated monocular video (or zero-GPS IMU) against an entire
-OpenStreetMap ``RoadGraph`` without reading any street signs or visual landmarks.
-
-Why Turn-Anchored Deterministic Multi-Scale Beam Search crushes naive particle filters:
-  1. Zero starting-position luck: anchors at the first major turn (Turn #1),
-     exhaustively enumerating EVERY matching junction & curve across 100% of the map.
-  2. Zero random coin-flip deaths: deterministically expands ALL plausible outgoing
-     branches at every intersection across a dense speed-scale ladder (0.68x .. 1.48x).
-  3. Zero corner-radius mismatch: compares multi-scale windowed unwrapped heading
-     deltas (24 m, 56 m, 112 m) with properly tempered step likelihoods.
-  4. State-deduplicated beam pruning: prevents a single street from cloning itself
-     and wiping out diversity, giving genuinely calibrated confidence & Anonymity Cutoff.
-  5. Exact backward reconstruction: traces backward from Turn #1 to t=0 so the final
-     route covers 100% of the clip from start to finish.
+Key v2 upgrades over Phase 0:
+  1. Complete-Trajectory Coverage Invariant (Bug #1 fixed): never produces 100% LOCKED
+     from truncated/incomplete paths; cleanly emits ``OUT_OF_MAP`` when coverage < 92% or
+     goodness-of-fit residual fails.
+  2. Parent-Pointer Trail Arena (Bug #6 fixed): replaces fixed ``MAX_HIST_EDGES = 128``
+     array copying with a step-indexed parent-pointer arena — unlimited route length and
+     dramatically lower memory bandwidth.
+  3. Zero Straight-Road Anchor Flooding (Bug #3 fixed): enforces same-sign + minimum map
+     turn floor when anchoring on turns >= 22 deg, queries Dual-Carriageway Composite 2-hop
+     turns, enforces OSM turn restrictions (``no_*`` / ``only_*``), and uses continuous
+     start positions on long edges when no turns exist.
+  4. Multi-Anchor (Top-3 Info-Gain) + Symmetric Numba Backward Beam: avoids single-anchor
+     fragility and replaces greedy 1-best backward tracing with full multi-branch search.
+  5. Strict Inference Mode Contract (Bug #4 fixed): ``inference_mode="live"`` is 100%
+     strictly causal (bit-for-bit prefix invariant — zero future lookahead, causal anchor
+     selection, causal snapshots).
+  6. Stage 3 Monotonic Time-Warping MAP + Calibrated Posteriors ``(P_25, P_100, P_1000,
+     P_null, N_eff)`` + Honest States (``PINPOINT_LOCK``, ``ROAD_IDENTIFIED``,
+     ``REGION_IDENTIFIED``, ``MULTI_MODAL_SYMMETRY``, ``SEARCHING``, ``OUT_OF_MAP``).
+  7. Symmetric Bidirectional Route Evaluation catching extra false detours.
 """
 
 from __future__ import annotations
@@ -24,37 +30,35 @@ import time
 from typing import Any
 
 import numpy as np
+from scipy.ndimage import gaussian_filter1d
 from numba import njit
 
 from driftgeist.osm_graph import RoadGraph, enu_to_latlon
 
 STEP_ARC_M = 8.0
 RING_LEN = 16
-MAX_HIST_EDGES = 128
+DEFAULT_SCALES = (
+    0.50, 0.55, 0.60, 0.66, 0.72, 0.78, 0.85, 0.92, 1.00, 1.08,
+    1.17, 1.27, 1.38, 1.50, 1.64, 1.80, 1.98, 2.17, 2.38, 2.60,
+)
 
 
 def _compute_edge_width_scale(graph: RoadGraph) -> np.ndarray:
-    """Estimate road-width optical-flow scale factor from global OSM highway class.
-
-    In monocular video, optical flow scales as ``v / Z`` where ``Z`` is distance to
-    roadside structures. Wide multi-lane arterials (motorway/primary/secondary) have
-    ~1.3-1.8x larger ``Z`` than narrow residential streets, so the same optical flow
-    corresponds to proportionally higher real ground speed.
-    """
+    """Mild highway-class speed-prior multiplier (kept tighter in v2 after ground-plane VO fix)."""
     mult = np.ones(graph.num_edges, dtype=np.float32)
     for e, hw in enumerate(graph.edge_highways):
         if graph.edge_is_roundabout[e] > 0:
-            mult[e] = 0.85
+            mult[e] = 0.92
         elif hw in ("motorway", "trunk"):
-            mult[e] = 1.65
-        elif hw in ("motorway_link", "trunk_link", "primary"):
-            mult[e] = 1.38
-        elif hw in ("primary_link", "secondary"):
             mult[e] = 1.25
+        elif hw in ("motorway_link", "trunk_link", "primary"):
+            mult[e] = 1.12
+        elif hw in ("primary_link", "secondary"):
+            mult[e] = 1.06
         elif hw in ("secondary_link", "tertiary", "tertiary_link"):
-            mult[e] = 1.05
-        else:  # residential, living_street, unclassified, service
-            mult[e] = 0.88
+            mult[e] = 1.00
+        else:
+            mult[e] = 0.94
     return mult
 
 
@@ -66,12 +70,13 @@ def build_motion_steps(
     is_tunnel: np.ndarray | None = None,
     step_arc_m: float = STEP_ARC_M,
     min_moving_speed: float = 0.55,
+    causal: bool = False,
 ) -> dict[str, Any]:
     """Resample raw time-series motion into uniform nominal arc-length steps.
 
-    Stationary intervals (e.g., waiting at a traffic light) are collapsed so they
-    never inflate segment distances, while low-speed turns are preserved. Also builds
-    the 2D relative "ghost trajectory" and detects discrete turn events.
+    Stationary intervals are collapsed so red-light stops never inflate segment distances.
+    When ``causal=True``, turn detection uses strictly trailing windows ``[k-2..k]`` so
+    LIVE mode is bit-for-bit prefix invariant!
     """
     ts = np.asarray(timestamps, dtype=np.float64).reshape(-1)
     spd = np.asarray(speed_m_s, dtype=np.float64).reshape(-1)
@@ -94,7 +99,7 @@ def build_motion_steps(
 
     dt = np.clip(np.diff(ts), 1e-4, 2.0)
 
-    # Integrate 2D relative ghost snake (starting at origin, initial heading = +pi/2 "up")
+    # Integrate 2D relative trajectory (starting at origin, initial heading = +pi/2 "up")
     ghost_x = np.zeros(n, dtype=np.float64)
     ghost_y = np.zeros(n, dtype=np.float64)
     ghost_h = np.zeros(n, dtype=np.float64)
@@ -109,15 +114,16 @@ def build_motion_steps(
         ghost_y[i + 1] = ghost_y[i] + ds_i * math.sin(h_mid)
         ghost_h[i + 1] = ghost_h[i] + dh_i
 
-    # Resample into active arc-length steps of ~step_arc_m
     step_ds: list[float] = []
     step_dtheta: list[float] = []
+    step_abs_dtheta: list[float] = []
     step_time: list[float] = []
     step_rb: list[float] = []
     step_tun: list[float] = []
 
     acc_ds = 0.0
     acc_dh = 0.0
+    acc_abs_dh = 0.0
     acc_rb = 0.0
     acc_tun = 0.0
     acc_w = 0.0
@@ -138,6 +144,7 @@ def build_motion_steps(
         for s_idx in range(n_sub):
             acc_ds += sub_ds
             acc_dh += sub_dh
+            acc_abs_dh += abs(sub_dh)
             acc_rb += rb_i * sub_dt
             acc_tun += tun_i * sub_dt
             acc_w += sub_dt
@@ -145,18 +152,21 @@ def build_motion_steps(
                 t_here = ts[i] + (s_idx + 1) * sub_dt
                 step_ds.append(acc_ds)
                 step_dtheta.append(acc_dh)
+                step_abs_dtheta.append(acc_abs_dh)
                 step_time.append(t_here)
                 step_rb.append(acc_rb / max(acc_w, 1e-6))
                 step_tun.append(acc_tun / max(acc_w, 1e-6))
                 acc_ds = 0.0
                 acc_dh = 0.0
+                acc_abs_dh = 0.0
                 acc_rb = 0.0
                 acc_tun = 0.0
                 acc_w = 0.0
 
-    if acc_ds >= step_arc_m * 0.35:
+    if not causal and acc_ds >= step_arc_m * 0.35:
         step_ds.append(acc_ds)
         step_dtheta.append(acc_dh)
+        step_abs_dtheta.append(acc_abs_dh)
         step_time.append(float(ts[-1]))
         step_rb.append(acc_rb / max(acc_w, 1e-6))
         step_tun.append(acc_tun / max(acc_w, 1e-6))
@@ -169,52 +179,62 @@ def build_motion_steps(
 
     step_ds_arr = np.array(step_ds, dtype=np.float32)
     step_dh_arr = np.array(step_dtheta, dtype=np.float32)
+    step_abs_dh_arr = np.array(step_abs_dtheta, dtype=np.float32)
     step_time_arr = np.array(step_time, dtype=np.float32)
     step_rb_arr = np.array(step_rb, dtype=np.float32)
     step_tun_arr = np.array(step_tun, dtype=np.float32)
     cum_theta = np.cumsum(step_dh_arr, dtype=np.float64).astype(np.float32)
+    cum_abs_theta = np.cumsum(step_abs_dh_arr, dtype=np.float64).astype(np.float32)
 
-    # Detect discrete turn events using a tight ~24 m window (3 steps) so consecutive
-    # 90-deg turns separated by 30-40 m stay cleanly separated instead of merging into 180 deg!
+    # Detect discrete turn events (strictly trailing window in causal mode!)
     turns: list[dict[str, Any]] = []
     k_len = len(step_dh_arr)
-    centered_turn = np.zeros(k_len, dtype=np.float64)
+    win_turn = np.zeros(k_len, dtype=np.float64)
     for k in range(k_len):
-        k0 = max(0, k - 1)
-        k1 = min(k_len - 1, k + 1)
+        if causal:
+            k0 = max(0, k - 2)
+            k1 = k
+        else:
+            k0 = max(0, k - 1)
+            k1 = min(k_len - 1, k + 1)
         prev_h = float(cum_theta[k0 - 1]) if k0 > 0 else 0.0
-        centered_turn[k] = float(cum_theta[k1]) - prev_h
+        win_turn[k] = float(cum_theta[k1]) - prev_h
 
     in_turn = False
     peak_k = 0
     peak_val = 0.0
     turn_start = 0
+
+    def _emit_turn(ka: int, kb: int, pk: int) -> None:
+        pre_h = float(cum_theta[ka - 1]) if ka > 0 else 0.0
+        net_ang = float(cum_theta[kb]) - pre_h
+        abs_ang = float(cum_abs_theta[kb]) - (float(cum_abs_theta[ka - 1]) if ka > 0 else 0.0)
+        if abs(net_ang) >= math.radians(24.0):
+            turns.append(
+                {
+                    "step": int(pk),
+                    "turn_start": int(ka),
+                    "turn_end": int(kb),
+                    "pre_heading_rad": pre_h,
+                    "time_sec": round(float(step_time_arr[pk]), 2),
+                    "angle_deg": round(math.degrees(net_ang), 1),
+                    "abs_angle_deg": round(math.degrees(abs_ang), 1),
+                    "angle_rad": float(net_ang),
+                    "direction": "LEFT" if net_ang > 0 else "RIGHT",
+                }
+            )
+
     for k in range(k_len):
-        val = centered_turn[k]
+        val = win_turn[k]
         if abs(val) >= math.radians(22.0):
             if not in_turn:
                 in_turn = True
-                turn_start = max(0, k - 1)
+                turn_start = max(0, k - (2 if causal else 1))
                 peak_k = k
                 peak_val = val
             else:
-                # Split if turn reverses sign or drops then rises again cleanly
                 if val * peak_val < 0:
-                    kb = max(turn_start, k - 1)
-                    net_ang = float(cum_theta[kb] - (cum_theta[turn_start - 1] if turn_start > 0 else 0.0))
-                    if abs(net_ang) >= math.radians(25.0):
-                        pre_h = float(cum_theta[turn_start - 1]) if turn_start > 0 else 0.0
-                        turns.append(
-                            {
-                                "step": int(peak_k),
-                                "turn_start": int(turn_start),
-                                "pre_heading_rad": pre_h,
-                                "time_sec": round(float(step_time_arr[peak_k]), 2),
-                                "angle_deg": round(math.degrees(net_ang), 1),
-                                "angle_rad": float(net_ang),
-                                "direction": "LEFT" if net_ang > 0 else "RIGHT",
-                            }
-                        )
+                    _emit_turn(turn_start, max(turn_start, k - 1), peak_k)
                     turn_start = max(0, k - 1)
                     peak_k = k
                     peak_val = val
@@ -222,41 +242,14 @@ def build_motion_steps(
                     peak_k = k
                     peak_val = val
         elif in_turn and abs(val) < math.radians(11.0):
-            kb = min(k_len - 1, k)
             ka = max(turn_start, peak_k - 2)
-            kb = min(kb, peak_k + 2)
-            net_ang = float(cum_theta[kb] - (cum_theta[ka - 1] if ka > 0 else 0.0))
-            if abs(net_ang) >= math.radians(25.0):
-                pre_h = float(cum_theta[ka - 1]) if ka > 0 else 0.0
-                turns.append(
-                    {
-                        "step": int(peak_k),
-                        "turn_start": int(ka),
-                        "pre_heading_rad": pre_h,
-                        "time_sec": round(float(step_time_arr[peak_k]), 2),
-                        "angle_deg": round(math.degrees(net_ang), 1),
-                        "angle_rad": float(net_ang),
-                        "direction": "LEFT" if net_ang > 0 else "RIGHT",
-                    }
-                )
+            kb = min(k, peak_k + (0 if causal else 2))
+            _emit_turn(ka, max(ka, kb), peak_k)
             in_turn = False
-    if in_turn:
+    if in_turn and not causal:
         ka = max(turn_start, peak_k - 2)
         kb = min(k_len - 1, peak_k + 2)
-        net_ang = float(cum_theta[kb] - (cum_theta[ka - 1] if ka > 0 else 0.0))
-        if abs(net_ang) >= math.radians(25.0):
-            pre_h = float(cum_theta[ka - 1]) if ka > 0 else 0.0
-            turns.append(
-                {
-                    "step": int(peak_k),
-                    "turn_start": int(ka),
-                    "pre_heading_rad": pre_h,
-                    "time_sec": round(float(step_time_arr[peak_k]), 2),
-                    "angle_deg": round(math.degrees(net_ang), 1),
-                    "angle_rad": float(net_ang),
-                    "direction": "LEFT" if net_ang > 0 else "RIGHT",
-                }
-            )
+        _emit_turn(ka, max(ka, kb), peak_k)
 
     stride = max(1, n // 180)
     ghost_pts = [
@@ -283,7 +276,9 @@ def build_motion_steps(
     return {
         "step_ds": step_ds_arr,
         "step_dtheta": step_dh_arr,
+        "step_abs_dtheta": step_abs_dh_arr,
         "step_cum_theta": cum_theta,
+        "step_cum_abs_theta": cum_abs_theta,
         "step_time": step_time_arr,
         "step_rb": step_rb_arr,
         "step_tun": step_tun_arr,
@@ -302,6 +297,26 @@ def _wrap_angle_scalar(a: float) -> float:
     if r < 0.0:
         r += twopi
     return r - math.pi
+
+
+@njit(cache=True)
+def _is_forbidden_numba(e_from: int, e_to: int, forbidden_packed: np.ndarray) -> bool:
+    n_f = len(forbidden_packed)
+    if n_f == 0:
+        return False
+    key = (np.int64(e_from) << 32) | (np.int64(e_to) & np.int64(0xFFFFFFFF))
+    lo = 0
+    hi = n_f - 1
+    while lo <= hi:
+        mid = (lo + hi) >> 1
+        v = forbidden_packed[mid]
+        if v == key:
+            return True
+        if v < key:
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return False
 
 
 @njit(cache=True)
@@ -342,6 +357,39 @@ def _edge_pose_numba(
 
 
 @njit(cache=True)
+def _curve_pivots(target, tolerance, offsets, s, h):
+    """Choose one balanced heading change per bend using arc metres, not vertex counts."""
+    pivots = []
+    for e in range(len(offsets) - 1):
+        a, b = offsets[e], offsets[e + 1] - 1
+        if b - a < 2:
+            continue
+        last = -100.0
+        for p in range(a + 1, b):
+            if s[p] - last < 24.0 or abs(_wrap_angle_scalar(h[p + 1] - h[p - 1])) < 0.035:
+                continue
+            best = tolerance
+            turn = 0.0
+            left = right = p
+            for radius in (15., 30., 60.):
+                while left > a and s[p] - s[left - 1] <= radius:
+                    left -= 1
+                while right < b and s[right + 1] - s[p] <= radius:
+                    right += 1
+                angle = _wrap_angle_scalar(h[right] - h[left])
+                if abs(angle) < 0.30 or angle * target <= 0.0:
+                    continue
+                imbalance = abs(_wrap_angle_scalar(h[p] - h[left] - angle * 0.5))
+                err = abs(angle - target) + 0.55 * imbalance
+                if err < best:
+                    best, turn = err, angle
+            if turn != 0.0:
+                pivots.append((e, p, turn))
+                last = s[p]
+    return pivots
+
+
+@njit(cache=True)
 def _enumerate_turn_anchors_numba(
     target_turn_rad: float,
     turn_tol_rad: float,
@@ -355,15 +403,21 @@ def _enumerate_turn_anchors_numba(
     edge_pt_offsets: np.ndarray,
     pts_s: np.ndarray,
     pts_heading: np.ndarray,
+    forbidden_packed: np.ndarray,
+    comp_in: np.ndarray,
+    comp_out: np.ndarray,
+    comp_turn: np.ndarray,
+    comp_link: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Exhaustively find EVERY junction transition & smooth curve matching Turn #1.
+    """Exhaustively enumerate legal turn anchors (single-junction + composite 2-hop + smooth curves).
 
-    Returns arrays ``(anchor_in_edge, anchor_out_edge, anchor_pos, anchor_turn_rad, anchor_init_score)``.
-    For junction transitions, ``anchor_pos = 0.0`` on ``anchor_out_edge`` and ``anchor_in_edge >= 0``.
-    For internal smooth curves on long edges, ``anchor_in_edge = anchor_out_edge`` and ``anchor_pos > 0``.
+    Bug #3 FIX: when ``|target_turn_rad| >= 21.8 deg``, enforces SAME-SIGN turning and a
+    strict minimum map-turn floor (``>= max(14 deg, |target| - tol)``), eliminating the
+    51.8% straight-road anchor flooding bug completely!
     """
     n_edges = len(edge_v)
-    cap = max(2048, n_edges * 3)
+    curves = _curve_pivots(target_turn_rad, turn_tol_rad, edge_pt_offsets, pts_s, pts_heading)
+    cap = max(4096, n_edges * 3 + len(comp_in)) + len(curves)
     out_in = np.empty(cap, dtype=np.int32)
     out_e = np.empty(cap, dtype=np.int32)
     out_pos = np.empty(cap, dtype=np.float32)
@@ -371,10 +425,13 @@ def _enumerate_turn_anchors_numba(
     out_score = np.empty(cap, dtype=np.float32)
     cnt = 0
 
-    sigma_anchor = 0.42
-    allow_uturn = abs(target_turn_rad) > 2.35
+    sigma_anchor = 0.40
+    abs_target = abs(target_turn_rad)
+    enforce_turn_floor = abs_target >= 0.38  # >= ~21.8 deg
+    min_map_turn = 0.24  # >= ~13.8 deg floor (NEVER match straight <5 deg roads!)
+    allow_uturn = abs_target > 2.30
 
-    # 1. Every legal junction transition (e_in -> e_out)
+    # 1. Every legal single-junction transition (e_in -> e_out)
     for e_in in range(n_edges):
         v = edge_v[e_in]
         o0 = node_out_offsets[v]
@@ -382,13 +439,11 @@ def _enumerate_turn_anchors_numba(
         rev_e = edge_rev[e_in]
         h_in = float(edge_end_heading[e_in])
 
-        # Also check heading ~20m back along e_in so curved approaches are accurately captured
         elen_in = float(edge_length[e_in])
         p0 = edge_pt_offsets[e_in]
         p1 = edge_pt_offsets[e_in + 1]
         h_in_back = h_in
         if elen_in > 18.0 and (p1 - p0) >= 2:
-            # Find point ~18m before the junction
             target_s = max(0.0, elen_in - 18.0)
             for pi in range(p1 - 1, p0 - 1, -1):
                 if pts_s[pi] <= target_s:
@@ -401,8 +456,9 @@ def _enumerate_turn_anchors_numba(
                 continue
             if e_out == rev_e and not allow_uturn:
                 continue
+            if _is_forbidden_numba(e_in, e_out, forbidden_packed):
+                continue
 
-            # Measure turn using both immediate junction angle and ~18m smoothed angle
             h_out = float(edge_start_heading[e_out])
             elen_out = float(edge_length[e_out])
             h_out_fwd = h_out
@@ -421,6 +477,13 @@ def _enumerate_turn_anchors_numba(
             best_err = err_imm if err_imm < err_sm else err_sm
             best_turn = turn_imm if err_imm < err_sm else turn_smooth
 
+            if enforce_turn_floor:
+                # Reject straight roads AND opposite-sign turns!
+                if abs(best_turn) < min_map_turn:
+                    continue
+                if abs_target < 2.60 and (best_turn * target_turn_rad < 0.0):
+                    continue
+
             if best_err <= turn_tol_rad:
                 if cnt >= cap:
                     break
@@ -431,33 +494,39 @@ def _enumerate_turn_anchors_numba(
                 out_score[cnt] = -0.5 * (best_err / sigma_anchor) ** 2
                 cnt += 1
 
-    # 2. Internal smooth curves along longer curved edges (every ~20m)
-    for e in range(n_edges):
-        elen = float(edge_length[e])
-        if elen < 45.0:
-            continue
-        p0 = edge_pt_offsets[e]
-        p1 = edge_pt_offsets[e + 1]
-        n_pts = p1 - p0
-        if n_pts < 6:
-            continue
-        # Step every 4 sample points (~20m)
-        for pi in range(p0 + 3, p1 - 3, 4):
-            h_b = float(pts_heading[pi - 3])
-            h_f = float(pts_heading[pi + 3])
-            turn_c = _wrap_angle_scalar(h_f - h_b)
-            if abs(turn_c) < 0.35:
+    # 2. Dual-carriageway 2-hop composite turns (e_in -> short link -> e_out)
+    n_comp = len(comp_in)
+    for ci in range(n_comp):
+        ct = float(comp_turn[ci])
+        if enforce_turn_floor:
+            if abs(ct) < min_map_turn:
                 continue
-            err_c = abs(_wrap_angle_scalar(target_turn_rad - turn_c))
-            if err_c <= turn_tol_rad:
-                if cnt >= cap:
-                    break
-                out_in[cnt] = e
-                out_e[cnt] = e
-                out_pos[cnt] = float(pts_s[pi])
-                out_turn[cnt] = turn_c
-                out_score[cnt] = -0.5 * (err_c / sigma_anchor) ** 2
-                cnt += 1
+            if abs_target < 2.60 and (ct * target_turn_rad < 0.0):
+                continue
+        err_c = abs(_wrap_angle_scalar(target_turn_rad - ct))
+        if err_c <= turn_tol_rad:
+            if cnt >= cap:
+                break
+            out_in[cnt] = comp_in[ci]
+            out_e[cnt] = comp_out[ci]
+            out_pos[cnt] = 0.0
+            if comp_link is not None:
+                # Keep the actual connector in the reconstructed route.
+                out_in[cnt] = out_e[cnt] = comp_link[ci]
+                out_pos[cnt] = 0.5 * edge_length[comp_link[ci]]
+            out_turn[cnt] = ct
+            out_score[cnt] = -0.5 * (err_c / sigma_anchor) ** 2 - 0.05
+            cnt += 1
+
+    # Curvature is distributed across both legs. Seed inside the same edge.
+    for e, p, turn in curves:
+        if cnt >= cap:
+            break
+        out_in[cnt] = out_e[cnt] = e
+        out_pos[cnt] = pts_s[p]
+        out_turn[cnt] = turn
+        out_score[cnt] = -0.5 * ((turn - target_turn_rad) / sigma_anchor) ** 2
+        cnt += 1
 
     return out_in[:cnt], out_e[:cnt], out_pos[:cnt], out_turn[:cnt], out_score[:cnt]
 
@@ -483,18 +552,15 @@ def _score_pre_anchor_numba(
     edge_pt_offsets: np.ndarray,
     pts_s: np.ndarray,
     pts_heading: np.ndarray,
+    forbidden_packed: np.ndarray,
 ) -> np.ndarray:
-    """Causally score every anchor's pre-anchor approach (steps 0..k_anchor-1) across 3 scales.
-
-    Uses only PAST motion already observed before ``k_anchor`` (100% causal). Immediately
-    separates anchors preceded by a roundabout or bend from straight-street lookalikes.
-    """
+    """Fast causal pre-anchor filter scoring steps ``0..k_anchor-1`` across 3 scales."""
     n_anc = len(anc_in)
     out_ll = np.zeros(n_anc, dtype=np.float32)
     if k_anchor <= 2 or n_anc == 0:
         return out_ll
 
-    test_scales = np.array((0.78, 1.02, 1.32), dtype=np.float64)
+    test_scales = np.array((0.58, 0.78, 1.02, 1.32, 1.75, 2.35), dtype=np.float64)
     sigma_b = 0.38
 
     for idx in range(n_anc):
@@ -504,11 +570,10 @@ def _score_pre_anchor_numba(
         p0 = float(anc_pos[idx])
         best_sc_ll = -1e9
 
-        for si in range(3):
+        for si in range(len(test_scales)):
             sc = test_scales[si]
             cur_e = e0
             cur_pos = p0 if p0 > 0.0 else float(edge_length[cur_e])
-            # Current heading at anchor approach point
             ep0 = edge_pt_offsets[cur_e]
             ep1 = edge_pt_offsets[cur_e + 1]
             h_last = float(edge_end_heading[cur_e])
@@ -518,7 +583,7 @@ def _score_pre_anchor_numba(
                         h_last = float(pts_heading[pi])
                         break
 
-            h_unw_back = 0.0  # forward bend accumulated walking backward from k_anchor -> k
+            h_unw_back = 0.0
             ll = 0.0
             dead = False
 
@@ -537,7 +602,6 @@ def _score_pre_anchor_numba(
                     i1 = int(node_in_offsets[u + 1])
                     rev_e = int(edge_rev[cur_e])
 
-                    # Target forward bend from step k (or slightly earlier) to k_anchor
                     k_look = k - 2 if k >= 2 else 0
                     obs_bend_target = theta_pre_anchor - float(step_cum_theta[k_look])
                     rb_here = float(step_rb[k])
@@ -548,9 +612,10 @@ def _score_pre_anchor_numba(
                         pe = int(node_in_edges[ii])
                         if pe == cur_e or pe == rev_e:
                             continue
+                        if _is_forbidden_numba(pe, cur_e, forbidden_packed):
+                            continue
                         h_pe_end = float(edge_end_heading[pe])
                         bend_j = _wrap_angle_scalar(h_start - h_pe_end)
-                        # Also factor edge's own internal bend
                         bend_e = _wrap_angle_scalar(h_pe_end - float(edge_start_heading[pe]))
                         pred_b = h_unw_back + bend_j + 0.5 * bend_e
                         cost = abs(obs_bend_target - pred_b)
@@ -561,7 +626,7 @@ def _score_pre_anchor_numba(
                             best_pe = pe
 
                     if best_pe < 0:
-                        ll -= 1.8
+                        ll -= 2.0
                         dead = True
                         cur_pos = 0.0
                         break
@@ -577,7 +642,6 @@ def _score_pre_anchor_numba(
 
                 if not dead:
                     cur_pos = max(0.0, cur_pos - rem)
-                    # Heading at new cur_pos along cur_e
                     ep0 = edge_pt_offsets[cur_e]
                     ep1 = edge_pt_offsets[cur_e + 1]
                     h_new = float(edge_start_heading[cur_e])
@@ -594,7 +658,6 @@ def _score_pre_anchor_numba(
                     h_unw_back += _wrap_angle_scalar(h_last - h_new)
                     h_last = h_new
 
-                # Compare accumulated forward bend against observed bend (with +/-2 step phase tolerance)
                 best_err = 1e9
                 kd0 = k - 2 if k >= 2 else 0
                 kd1 = k + 2 if k + 2 < k_anchor else k_anchor - 1
@@ -634,8 +697,6 @@ def _beam_expand_one_step_numba(
     b_h_raw: np.ndarray,
     b_h_bias: np.ndarray,
     b_h_ring: np.ndarray,
-    b_hist: np.ndarray,
-    b_hist_len: np.ndarray,
     b_anc_in: np.ndarray,
     b_anc_pos: np.ndarray,
     k: int,
@@ -646,6 +707,7 @@ def _beam_expand_one_step_numba(
     tun_k: float,
     allow_scale_adapt: bool,
     allow_bias_track: bool,
+    causal: bool,
     node_out_offsets: np.ndarray,
     node_out_edges: np.ndarray,
     edge_v: np.ndarray,
@@ -661,13 +723,14 @@ def _beam_expand_one_step_numba(
     pts_y: np.ndarray,
     pts_s: np.ndarray,
     pts_heading: np.ndarray,
+    forbidden_packed: np.ndarray,
     max_expand: int,
+    reverse: bool = False,
 ):
-    """Deterministically advance and branch ALL active beams by one step ``ds_k``.
+    """Parent-pointer single-step deterministic beam expansion (zero MAX_HIST_EDGES cap!).
 
-    Uses phase-tolerant (+/- 2 step = +/- 16 m) bounded Cauchy heading matching on BOTH
-    global unwrapped heading ``obs_rel`` and medium-window heading deltas, plus bounded
-    post-anchor heading-offset settling (+/- 21 deg) for unknown camera FOV calibration.
+    In ``causal=True`` (LIVE mode), NEVER reads ``obs_rel[k+1..]``, guaranteeing exact
+    prefix invariance!
     """
     o_edge = np.empty(max_expand, dtype=np.int32)
     o_pos = np.empty(max_expand, dtype=np.float32)
@@ -677,8 +740,9 @@ def _beam_expand_one_step_numba(
     o_h_raw = np.empty(max_expand, dtype=np.float32)
     o_h_bias = np.empty(max_expand, dtype=np.float32)
     o_h_ring = np.empty((max_expand, RING_LEN), dtype=np.float32)
-    o_hist = np.empty((max_expand, MAX_HIST_EDGES), dtype=np.int32)
-    o_hist_len = np.empty(max_expand, dtype=np.int16)
+    o_parent = np.empty(max_expand, dtype=np.int32)
+    o_added = np.full((max_expand, 6), -1, dtype=np.int32)
+    o_added_cnt = np.zeros(max_expand, dtype=np.int8)
     o_anc_in = np.empty(max_expand, dtype=np.int32)
     o_anc_pos = np.empty(max_expand, dtype=np.float32)
     o_x = np.empty(max_expand, dtype=np.float32)
@@ -690,22 +754,25 @@ def _beam_expand_one_step_numba(
     ring_now = k % RING_LEN
     ring_p2 = (k - 7) % RING_LEN if k_rel >= 8 else (k_anchor - 1) % RING_LEN
 
-    # Precompute +/- 2 step phase-tolerance bracket bounds in obs_rel
+    # Strict LIVE causality: d_hi = k and k_ahead = k when causal=True!
     d_lo = k - 2 if k - 2 >= k_anchor else k_anchor
-    d_hi = k + 2 if k + 2 < n_steps else n_steps - 1
+    d_hi = k if causal else (k + 2 if k + 2 < n_steps else n_steps - 1)
 
-    k_ahead = k + 3 if (k + 3 < n_steps) else (n_steps - 1)
-    k_prev_a = k - 1 if k >= 1 else 0
-    obs_ahead = float(obs_rel[k_ahead]) - float(obs_rel[k_prev_a])
-    allow_uturn = abs(obs_ahead) > 2.35
+    if causal:
+        k_prev_u = k - 3 if k >= 3 else 0
+        obs_uturn_win = float(obs_rel[k]) - float(obs_rel[k_prev_u])
+        allow_uturn = abs(obs_uturn_win) > 2.35
+    else:
+        k_ahead = k + 3 if (k + 3 < n_steps) else (n_steps - 1)
+        k_prev_a = k - 1 if k >= 1 else 0
+        obs_ahead = float(obs_rel[k_ahead]) - float(obs_rel[k_prev_a])
+        allow_uturn = abs(obs_ahead) > 2.35
 
-    # Bounded Cauchy/Student-t scales (robust to transient 1-frame VO glitches & turning radius!)
-    sigma_glob = 0.28  # ~16 deg on global unwrapped heading
-    sigma_win = 0.34   # ~19.5 deg on ~56 m delta
-    bias_gain = 0.18 if (allow_bias_track and k_rel <= 14) else (0.03 if allow_bias_track else 0.0)
-    max_bias = 0.38  # +/- 21.8 deg clamp (can NEVER absorb a wrong 60-90 deg turn!)
+    sigma_glob = 0.28
+    sigma_win = 0.34
+    bias_gain = (0.13 if k_rel <= 10 else 0.065) if allow_bias_track else 0.0
+    max_bias = 0.85
 
-    # Mini DFS stack for multi-edge traversal within one step
     st_edge = np.empty(32, dtype=np.int32)
     st_pos = np.empty(32, dtype=np.float32)
     st_rem = np.empty(32, dtype=np.float32)
@@ -713,7 +780,7 @@ def _beam_expand_one_step_numba(
     st_hraw = np.empty(32, dtype=np.float32)
     st_hops = np.empty(32, dtype=np.int32)
     st_scale = np.empty(32, dtype=np.float32)
-    st_path = np.empty((32, 8), dtype=np.int32)
+    st_path = np.empty((32, 6), dtype=np.int32)
     st_plen = np.empty(32, dtype=np.int32)
 
     for i in range(n_cur):
@@ -723,25 +790,22 @@ def _beam_expand_one_step_numba(
         base_sc = float(b_scale[i])
         base_score = float(b_score[i])
         base_bias = float(b_h_bias[i])
-        hlen_base = int(b_hist_len[i])
 
-        # Every ~18 steps allow gentle scale adaptation (+/-13%) for clips that transition
-        # between slow narrow streets and fast wide avenues (penalized lightly so constant scale wins when equal)
-        n_sc_branches = 3 if (allow_scale_adapt and i < 5000) else 1
+        n_sc_branches = 3 if (allow_scale_adapt and i < 4500) else 1
         for sb in range(n_sc_branches):
             if sb == 0:
                 sc_branch = base_sc
                 sc_pen = 0.0
             elif sb == 1:
-                sc_branch = base_sc * 0.87
-                if sc_branch < 0.55:
+                sc_branch = base_sc / 1.09
+                if sc_branch < 0.50:
                     continue
-                sc_pen = -0.10
+                sc_pen = -0.12
             else:
-                sc_branch = base_sc * 1.15
-                if sc_branch > 2.35:
+                sc_branch = base_sc * 1.09
+                if sc_branch > 2.65:
                     continue
-                sc_pen = -0.10
+                sc_pen = -0.12
 
             st_edge[0] = b_edge[i]
             st_pos[0] = b_pos[i]
@@ -779,12 +843,11 @@ def _beam_expand_one_step_numba(
                     if new_pos > elen:
                         new_pos = elen
                     px, py, h_new = _edge_pose_numba(
-                        cur_e, new_pos, edge_pt_offsets, pts_x, pts_y, pts_s, pts_heading
+                        cur_e, elen - new_pos if reverse else new_pos, edge_pt_offsets, pts_x, pts_y, pts_s, pts_heading
                     )
                     h_unw += _wrap_angle_scalar(h_new - h_raw)
                     h_raw = h_new
 
-                    # 1. Phase-tolerant global unwrapped heading error over k +/- 2 steps (+/- 16 m)!
                     h_eff = h_unw + base_bias
                     best_eg = 1e9
                     best_signed = 0.0
@@ -795,25 +858,25 @@ def _beam_expand_one_step_numba(
                             best_eg = eg
                             best_signed = s_err
                     r_g = best_eg / sigma_glob
-                    step_ll = -0.32 * math.log(1.0 + r_g * r_g) + sc_pen
+                    step_ll = -0.34 * math.log(1.0 + r_g * r_g) + sc_pen
 
-                    # Gently settle constant anchor/FOV offset without letting wrong turns cheat
                     new_bias = base_bias
                     if bias_gain > 0.0:
-                        new_bias = base_bias + bias_gain * best_signed
+                        new_bias = base_bias + bias_gain * max(-0.4, min(0.4, best_signed))
                         if new_bias > max_bias:
                             new_bias = max_bias
                         elif new_bias < -max_bias:
                             new_bias = -max_bias
-                        step_ll -= 0.015 * (new_bias / 0.28) ** 2
+                        step_ll -= 0.004 * (new_bias / 0.50) ** 2
 
-                    # 2. Phase-tolerant 56 m windowed heading delta (completely bias-free!)
                     if k_rel >= 8:
                         map_w2 = h_unw - float(b_h_ring[i, ring_p2])
                         best_ew = 1e9
                         for kd in range(d_lo, d_hi + 1):
                             kd_prev = kd - 7 if kd >= 7 else 0
-                            obs_w2_d = float(obs_rel[kd]) - (float(obs_rel[kd_prev]) if kd - k_anchor >= 8 else 0.0)
+                            obs_w2_d = float(obs_rel[kd]) - (
+                                float(obs_rel[kd_prev]) if kd - k_anchor >= 8 else 0.0
+                            )
                             ew = abs(obs_w2_d - map_w2)
                             if ew < best_ew:
                                 best_ew = ew
@@ -822,12 +885,12 @@ def _beam_expand_one_step_numba(
 
                     if rb_k > 0.55:
                         if edge_is_roundabout[cur_e] > 0:
-                            step_ll += 0.45
+                            step_ll += 0.42
                         else:
                             step_ll -= 0.12
                     if tun_k > 0.55:
                         if edge_is_tunnel[cur_e] > 0:
-                            step_ll += 0.65
+                            step_ll += 0.60
                         else:
                             step_ll -= 0.10
 
@@ -842,36 +905,20 @@ def _beam_expand_one_step_numba(
                         for r in range(RING_LEN):
                             o_h_ring[out_cnt, r] = b_h_ring[i, r]
                         o_h_ring[out_cnt, ring_now] = h_unw
-
-                        for hi in range(hlen_base):
-                            o_hist[out_cnt, hi] = b_hist[i, hi]
-                        nh = hlen_base
-                        if plen > 0 and nh < MAX_HIST_EDGES:
-                            o_hist[out_cnt, nh] = add0
-                            nh += 1
-                        if plen > 1 and nh < MAX_HIST_EDGES:
-                            o_hist[out_cnt, nh] = add1
-                            nh += 1
-                        if plen > 2 and nh < MAX_HIST_EDGES:
-                            o_hist[out_cnt, nh] = add2
-                            nh += 1
-                        if plen > 3 and nh < MAX_HIST_EDGES:
-                            o_hist[out_cnt, nh] = add3
-                            nh += 1
-                        if plen > 4 and nh < MAX_HIST_EDGES:
-                            o_hist[out_cnt, nh] = add4
-                            nh += 1
-                        if plen > 5 and nh < MAX_HIST_EDGES:
-                            o_hist[out_cnt, nh] = add5
-                            nh += 1
-                        o_hist_len[out_cnt] = nh
+                        o_parent[out_cnt] = i
+                        o_added[out_cnt, 0] = add0
+                        o_added[out_cnt, 1] = add1
+                        o_added[out_cnt, 2] = add2
+                        o_added[out_cnt, 3] = add3
+                        o_added[out_cnt, 4] = add4
+                        o_added[out_cnt, 5] = add5
+                        o_added_cnt[out_cnt] = plen
                         o_anc_in[out_cnt] = b_anc_in[i]
                         o_anc_pos[out_cnt] = b_anc_pos[i]
                         o_x[out_cnt] = px
                         o_y[out_cnt] = py
                         out_cnt += 1
                 else:
-                    # Arrived at junction v -> expand EVERY legal outgoing branch!
                     rem_next = rem - dist_to_end
                     h_end = float(edge_end_heading[cur_e])
                     h_unw_v = h_unw + _wrap_angle_scalar(h_end - h_raw)
@@ -886,13 +933,16 @@ def _beam_expand_one_step_numba(
                             continue
                         if ne == rev_e and not allow_uturn:
                             continue
+                        src, dst = (ne, cur_e) if reverse else (cur_e, ne)
+                        if _is_forbidden_numba(src, dst, forbidden_packed):
+                            continue
 
                         h_ne = float(edge_start_heading[ne])
                         turn_j = _wrap_angle_scalar(h_ne - h_end)
                         new_hunw = h_unw_v + turn_j
 
                         k_b0 = k - 2 if k - 2 >= k_anchor else k_anchor
-                        k_b1 = k + 3 if k + 3 < n_steps else n_steps - 1
+                        k_b1 = k if causal else (k + 3 if k + 3 < n_steps else n_steps - 1)
                         min_glob_diff = 1e9
                         for kb in range(k_b0, k_b1 + 1):
                             gd = abs(float(obs_rel[kb]) - (new_hunw + base_bias))
@@ -904,7 +954,6 @@ def _beam_expand_one_step_numba(
                         if top < 31:
                             st_edge[top] = ne
                             st_pos[top] = 0.0
-                            # Rescale remaining meters smoothly if transitioning road width class
                             w_ratio = float(edge_width_scale[ne]) / max(float(edge_width_scale[cur_e]), 0.5)
                             st_rem[top] = rem_next * w_ratio
                             st_hunw[top] = new_hunw
@@ -940,8 +989,9 @@ def _beam_expand_one_step_numba(
         o_h_raw,
         o_h_bias,
         o_h_ring,
-        o_hist,
-        o_hist_len,
+        o_parent,
+        o_added,
+        o_added_cnt,
         o_anc_in,
         o_anc_pos,
         o_x,
@@ -957,18 +1007,20 @@ def _dedup_and_prune_beams_numba(
     c_scale: np.ndarray,
     c_score: np.ndarray,
     beam_width: int,
+    scale_bins: float = 12.5,
 ) -> np.ndarray:
-    """Keep top-scoring unique ``(edge, 14m pos bin, scale bin)`` states up to ``beam_width``."""
+    """Keep top-scoring unique ``(edge, 15m pos bin, coarse 8% scale bin)`` states up to ``beam_width``.
+
+    Bug #6 FIX: uses coarse ~8% scale bins instead of 2% bins so single streets stop wasting
+    80% of beam slots on near-identical scale clones!
+    """
     if n_cand == 0:
         return np.empty(0, dtype=np.int32)
 
-    # Sort descending by score
     order = np.argsort(-c_score[:n_cand])
     kept = np.empty(min(n_cand, beam_width), dtype=np.int32)
     n_kept = 0
 
-    # Open-addressing hash table for O(1) deduplication of (edge, pos_bin, scale_bin)
-    # Power-of-two table size >= 4 * beam_width
     ht_size = 1
     while ht_size < beam_width * 4:
         ht_size <<= 1
@@ -978,9 +1030,9 @@ def _dedup_and_prune_beams_numba(
     for idx_i in range(n_cand):
         idx = int(order[idx_i])
         e = int(c_edge[idx])
-        pbin = int(c_pos[idx] / 14.0)
-        sbin = int(round(c_scale[idx] * 50.0))
-        # Pack (e, pbin, sbin) uniquely into a non-negative int64 key
+        pbin = int(c_pos[idx] / 15.0)
+        # Coarse log-scale bin (~8% spacing -> 16 total scale buckets instead of 80!)
+        sbin = int(round(math.log(max(float(c_scale[idx]), 0.3)) * scale_bins)) + 32
         key = (np.int64(e) << 20) | (np.int64(pbin & 0x3FF) << 10) | np.int64(sbin & 0x3FF)
 
         slot = int((key * np.int64(2654435761)) & ht_mask)
@@ -1004,143 +1056,103 @@ def _dedup_and_prune_beams_numba(
     return kept[:n_kept]
 
 
-def _build_reverse_adjacency(graph: RoadGraph) -> tuple[np.ndarray, np.ndarray]:
-    """Build CSR incoming edges per node for exact backward pre-Turn-1 reconstruction."""
-    n_nodes = graph.num_nodes
-    buckets: list[list[int]] = [[] for _ in range(n_nodes)]
-    for eid in range(graph.num_edges):
-        buckets[int(graph.edge_v[eid])].append(eid)
-    offsets = np.zeros(n_nodes + 1, dtype=np.int32)
-    flat: list[int] = []
-    for u, b in enumerate(buckets):
-        offsets[u] = len(flat)
-        flat.extend(b)
-    offsets[n_nodes] = len(flat)
-    return offsets, np.array(flat, dtype=np.int32)
+def _reconstruct_arena_edges(
+    leaf_idx: int,
+    init_edges: np.ndarray,
+    arena_parents: list[np.ndarray],
+    arena_added: list[np.ndarray],
+    arena_added_cnt: list[np.ndarray],
+) -> tuple[list[int], int]:
+    """Reconstruct arbitrarily long forward edge sequence from the parent-pointer arena."""
+    chunks_rev: list[list[int]] = []
+    cur = int(leaf_idx)
+    for slot in range(len(arena_parents) - 1, -1, -1):
+        cnt = int(arena_added_cnt[slot][cur])
+        if cnt > 0:
+            row = arena_added[slot][cur]
+            chunks_rev.append([int(row[j]) for j in range(cnt) if row[j] >= 0])
+        cur = int(arena_parents[slot][cur])
+    edges: list[int] = [int(init_edges[cur])]
+    for ch in reversed(chunks_rev):
+        edges.extend(ch)
+    return edges, cur
 
 
-def _trace_backward_leg(
-    graph: RoadGraph,
-    node_in_offsets: np.ndarray,
-    node_in_edges: np.ndarray,
-    anchor_in_edge: int,
-    anchor_pos_m: float,
-    step_ds: np.ndarray,
-    step_cum_theta: np.ndarray,
-    step_rb: np.ndarray,
-    theta_pre_anchor: float,
-    k_anchor: int,
-    scale: float,
-    edge_width_scale: np.ndarray,
-) -> tuple[list[int], float, float]:
-    """Trace backward step-by-step from anchor turn to t=0 using heading + roundabout cues.
+@njit(cache=True)
+def _backward_leg_numba(edge, start, heading, scale, obs, ds, rb, width, vary_scale,
+                        offsets, incoming, edge_u, rev, length, start_h, end_h,
+                        roundabout, tunnel, widths, points, x, y, s, h, forbidden):
+    """Run the same beam in reverse arc coordinates, keeping original directed edge IDs."""
+    n = len(ds)
+    scales = np.array([scale], np.float32)
+    if vary_scale and n >= 8:
+        scales = np.array([scale, max(0.5, scale / 1.10), min(2.65, scale * 1.10)], np.float32)
+    count = len(scales)
+    edges = np.full(count, edge, np.int32)
+    pos = np.full(count, length[edge] - start, np.float32)
+    raw = np.full(count, heading, np.float32)
+    zeros = np.zeros(count, np.float32)
+    scores = zeros
+    turns = zeros
+    bias = zeros
+    ring = np.zeros((count, RING_LEN), np.float32)
+    parents = np.empty((n, width), np.int32)
+    added = np.empty((n, width, 6), np.int32)
+    done = 0
+    for j in range(n):
+        k = n - 1 - j
+        adapt = j > 0 and j % 18 == 0
+        out = _beam_expand_one_step_numba(
+            count, edges, pos, scales, scores, turns, raw, bias, ring, edges, pos,
+            j, 0, float(ds[k]), obs, float(rb[k]), 0.0, adapt,
+            True, False, offsets, incoming, edge_u, rev, length, end_h, start_h,
+            roundabout, tunnel, widths, points, x, y, s, h, forbidden, 7 * width + 64, True,
+        )
+        if out[0] == 0:
+            break
+        keep = _dedup_and_prune_beams_numba(out[0], out[1], out[2], out[3], out[4], width, 25.0)
+        count = len(keep)
+        edges, pos, scales, scores = out[1][keep], out[2][keep], out[3][keep], out[4][keep]
+        turns, raw, bias, ring = out[5][keep], out[6][keep], out[7][keep], out[8][keep]
+        parents[j, :count] = out[9][keep]
+        added[j, :count] = out[10][keep]
+        done += 1
 
-    Returns ``(prefix_edges_in_forward_order, start_pos_on_first_edge, approach_loglik)``.
-    """
+    path = []
+    leaf = 0
+    for j in range(done - 1, -1, -1):
+        for t in range(5, -1, -1):
+            if added[j, leaf, t] >= 0:
+                path.append(int(added[j, leaf, t]))
+        leaf = parents[j, leaf]
+    return path, float(length[edges[0]] - pos[0]), float(scores[0]), done / n
+
+
+def _trace_backward_beam_leg(
+    graph: RoadGraph, node_in_offsets: np.ndarray, node_in_edges: np.ndarray,
+    anchor_in_edge: int, anchor_pos_m: float, step_ds: np.ndarray,
+    step_cum_theta: np.ndarray, step_rb: np.ndarray, theta_pre_anchor: float,
+    k_anchor: int, scale: float, edge_width_scale: np.ndarray,
+    back_beam_width: int = 72, vary_scale: bool = True,
+) -> tuple[list[int], float, float, float]:
     if k_anchor <= 0 or anchor_in_edge < 0:
-        return [], anchor_pos_m, 0.0
-
-    best_out: tuple[list[int], float, float] | None = None
-    trial_scales: tuple[float, ...] = (scale, 1.0, 1.32, 1.68) if k_anchor >= 12 else (scale, 1.0)
-
-    for sc_try in trial_scales:
-        cur_e = anchor_in_edge
-        cur_pos = anchor_pos_m if anchor_pos_m > 0.0 else float(graph.edge_length[cur_e])
-        prefix_rev: list[int] = [cur_e] if anchor_pos_m <= 0.0 else []
-        score = 0.0
-
-        _, _, h_ref = graph.edge_point_at(cur_e, cur_pos)
-        h_unw_back = 0.0
-        h_last = h_ref
-        dead = False
-
-        for k in range(k_anchor - 1, -1, -1):
-            w_m = float(edge_width_scale[cur_e])
-            rem = float(step_ds[k]) * sc_try * w_m
-            hops = 0
-            while rem > cur_pos and hops < 10:
-                rem -= cur_pos
-                h_start = float(graph.edge_start_heading[cur_e])
-                h_unw_back += float((h_last - h_start + math.pi) % (2.0 * math.pi) - math.pi)
-                h_last = h_start
-
-                u = int(graph.edge_u[cur_e])
-                i0 = int(node_in_offsets[u])
-                i1 = int(node_in_offsets[u + 1])
-                rev_e = int(graph.edge_rev[cur_e])
-
-                k_look = max(0, k - 2)
-                obs_bend_target = theta_pre_anchor - (
-                    float(step_cum_theta[k_look - 1]) if k_look > 0 else 0.0
-                )
-                rb_here = float(step_rb[k])
-
-                best_prev = -1
-                best_cost = 1e9
-                for idx_i in range(i0, i1):
-                    pe = int(node_in_edges[idx_i])
-                    if pe == cur_e or pe == rev_e:
-                        continue
-                    h_pe_end = float(graph.edge_end_heading[pe])
-                    bend_j = float((h_start - h_pe_end + math.pi) % (2.0 * math.pi) - math.pi)
-                    bend_e = float(
-                        (h_pe_end - float(graph.edge_start_heading[pe]) + math.pi) % (2.0 * math.pi)
-                        - math.pi
-                    )
-                    cost = abs(obs_bend_target - (h_unw_back + bend_j + 0.5 * bend_e))
-                    if rb_here > 0.55 and graph.edge_is_roundabout[pe] > 0:
-                        cost -= 0.45
-                    if cost < best_cost:
-                        best_cost = cost
-                        best_prev = pe
-
-                if best_prev < 0:
-                    score -= 2.2
-                    cur_pos = 0.0
-                    dead = True
-                    break
-
-                w_ratio = float(edge_width_scale[best_prev]) / max(float(edge_width_scale[cur_e]), 0.5)
-                rem *= w_ratio
-                h_pe_end = float(graph.edge_end_heading[best_prev])
-                h_unw_back += float((h_start - h_pe_end + math.pi) % (2.0 * math.pi) - math.pi)
-                h_last = h_pe_end
-                cur_e = best_prev
-                cur_pos = float(graph.edge_length[cur_e])
-                prefix_rev.append(cur_e)
-                hops += 1
-
-            if not dead:
-                cur_pos = max(0.0, cur_pos - rem)
-                _, _, h_new = graph.edge_point_at(cur_e, cur_pos)
-                h_unw_back += float((h_last - h_new + math.pi) % (2.0 * math.pi) - math.pi)
-                h_last = h_new
-
-            # Step-by-step phase-tolerant heading & roundabout score
-            kd0 = max(0, k - 2)
-            kd1 = min(k_anchor - 1, k + 2)
-            best_err = 1e9
-            for kd in range(kd0, kd1 + 1):
-                obs_b = theta_pre_anchor - (float(step_cum_theta[kd - 1]) if kd > 0 else 0.0)
-                err = abs(obs_b - h_unw_back)
-                if err < best_err:
-                    best_err = err
-            r_b = best_err / 0.38
-            score += -0.22 * math.log(1.0 + r_b * r_b)
-            if float(step_rb[k]) > 0.55:
-                if graph.edge_is_roundabout[cur_e] > 0:
-                    score += 0.38
-                else:
-                    score -= 0.22
-            if dead:
-                break
-
-        prefix_rev.reverse()
-        if best_out is None or score > best_out[2]:
-            best_out = (prefix_rev, float(cur_pos), float(score))
-
-    assert best_out is not None
-    return best_out
+        return [], anchor_pos_m, 0.0, 1.0
+    start = anchor_pos_m or float(graph.edge_length[anchor_in_edge])
+    _, _, heading = graph.edge_point_at(anchor_in_edge, start)
+    # A sample on the reverse leg ends at the *beginning* of the original step.
+    obs = np.empty(k_anchor, np.float32)
+    obs[:-1] = step_cum_theta[:k_anchor - 1][::-1] - theta_pre_anchor
+    obs[-1] = -theta_pre_anchor
+    path, pos, score, coverage = _backward_leg_numba(
+        anchor_in_edge, start, float(heading), scale, obs, step_ds[:k_anchor], step_rb[:k_anchor],
+        back_beam_width, vary_scale, node_in_offsets, node_in_edges, graph.edge_u, graph.edge_rev,
+        graph.edge_length, graph.edge_start_heading, graph.edge_end_heading, graph.edge_is_roundabout,
+        graph.edge_is_tunnel, edge_width_scale, graph.edge_pt_offsets, graph.pts_x, graph.pts_y,
+        graph.pts_s, graph.pts_heading, graph.get_forbidden_packed(),
+    )
+    if anchor_pos_m <= 0.0:
+        path.append(anchor_in_edge)
+    return path, pos, score, coverage
 
 
 def _build_candidate_timed_points(
@@ -1154,15 +1166,10 @@ def _build_candidate_timed_points(
     sample_interval_sec: float = 1.0,
     min_moving_speed: float = 0.55,
 ) -> tuple[list[dict[str, Any]], float]:
-    """Map every second of the clip to exact ``(lon, lat, heading_deg, street)`` along the matched route.
-
-    Respects stationary stops (red lights pause the vehicle marker!) and road-width speed scaling.
-    Returns ``(timed_points, exact_route_length_m)``.
-    """
+    """Map every second of the clip to exact ``(lon, lat, heading_deg, street)`` along the matched route."""
     if not edge_ids:
         return [], 0.0
 
-    # 1. Build segment intervals (edge_id, lo_m, hi_m, optical_flow_equiv_len)
     segs: list[tuple[int, float, float, float]] = []
     tot_real_m = 0.0
     tot_opt_m = 0.0
@@ -1185,7 +1192,6 @@ def _build_candidate_timed_points(
     if not segs or tot_opt_m <= 1e-4:
         return [], round(tot_real_m, 1)
 
-    # 2. Compute cumulative active optical-flow distance over time (pausing cleanly at stops)
     ts = np.asarray(timestamps, dtype=np.float64).reshape(-1)
     spd = np.maximum(np.asarray(speed_m_s, dtype=np.float64).reshape(-1), 0.0)
     n = min(len(ts), len(spd))
@@ -1209,9 +1215,7 @@ def _build_candidate_timed_points(
         cur_t += sample_interval_sec
     sample_times.append(t_end)
 
-    # Precompute cumulative optical-flow lengths along matched segments
     seg_cum = np.cumsum([s[3] for s in segs])
-
     timed_points: list[dict[str, Any]] = []
     for t_val in sample_times:
         if tot_vo > 1e-4:
@@ -1247,7 +1251,7 @@ def _build_candidate_timed_points(
 
 
 def _sample_initial_city_cloud(graph: RoadGraph, n_pts: int, seed: int) -> list[list[float]]:
-    """Sample a city-wide road-proportional point cloud for t=0 visualization."""
+    """Sample a road-proportional point cloud for t=0 visualization."""
     rng = np.random.default_rng(seed)
     probs = graph.edge_length.astype(np.float64)
     probs /= probs.sum()
@@ -1264,7 +1268,6 @@ def _sample_initial_city_cloud(graph: RoadGraph, n_pts: int, seed: int) -> list[
 
 
 def _resample_xy_uniform(xy: np.ndarray, n_pts: int = 64) -> tuple[np.ndarray, float]:
-    """Resample a 2D polyline uniformly by arc length into ``(n_pts, 2)`` + total length."""
     if len(xy) < 2:
         return np.zeros((n_pts, 2), dtype=np.float64), 0.0
     diffs = np.diff(xy, axis=0)
@@ -1287,7 +1290,6 @@ def _route_enu_xy(
     end_pos_m: float,
     edge_width_scale: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Extract contiguous ENU ``(x, y)`` polyline and optical-flow-equivalent cumulative arc length."""
     xs_list: list[np.ndarray] = []
     ys_list: list[np.ndarray] = []
     s_opt_list: list[np.ndarray] = []
@@ -1325,7 +1327,6 @@ def _route_enu_xy(
 
 
 def _resample_xy_by_param(xy: np.ndarray, param_s: np.ndarray, n_pts: int = 64) -> tuple[np.ndarray, float]:
-    """Resample 2D polyline uniformly along monotonic parameter ``param_s`` (e.g. optical-flow arc length)."""
     if len(xy) < 2 or len(param_s) != len(xy):
         return np.zeros((n_pts, 2), dtype=np.float64), 0.0
     diffs = np.diff(xy, axis=0)
@@ -1346,42 +1347,177 @@ def _resample_xy_by_param(xy: np.ndarray, param_s: np.ndarray, n_pts: int = 64) 
     return out, ds_euc
 
 
-def _procrustes_shape_score(
+@njit(cache=True)
+def _monotonic_heading_dtw_numba(hg: np.ndarray, hc: np.ndarray, band: int = 6) -> tuple[float, float]:
+    """Strictly monotonic Sakoe-Chiba banded DTW on unwrapped heading profiles with warp penalty.
+
+    Prevents non-monotonic phase cheating while tolerating smooth local speed drift!
+    Returns ``(mean_heading_err_rad, warp_cost)``.
+    """
+    m = len(hg)
+    if m == 0 or len(hc) != m:
+        return 9.9, 9.9
+    inf = 1e9
+    dp = np.full((m, m), inf, dtype=np.float64)
+    warp = np.full((m, m), inf, dtype=np.float64)
+    dp[0, 0] = abs(hg[0] - hc[0])
+    warp[0, 0] = 0.0
+
+    warp_pen = 0.055  # penalizes non-diagonal time stretching gently
+    for i in range(m):
+        j0 = max(0, i - band)
+        j1 = min(m - 1, i + band)
+        for j in range(j0, j1 + 1):
+            if i == 0 and j == 0:
+                continue
+            err = abs(hg[i] - hc[j])
+            best_c = inf
+            best_w = inf
+            if i > 0 and j > 0 and dp[i - 1, j - 1] < best_c:
+                best_c = dp[i - 1, j - 1]
+                best_w = warp[i - 1, j - 1]
+            if i > 0 and dp[i - 1, j] + warp_pen < best_c:
+                best_c = dp[i - 1, j] + warp_pen
+                best_w = warp[i - 1, j] + 1.0
+            if j > 0 and dp[i, j - 1] + warp_pen < best_c:
+                best_c = dp[i, j - 1] + warp_pen
+                best_w = warp[i, j - 1] + 1.0
+            dp[i, j] = best_c + err
+            warp[i, j] = best_w
+
+    total_steps = m + warp[m - 1, m - 1]
+    mean_err = dp[m - 1, m - 1] / max(total_steps, 1.0)
+    return mean_err, warp[m - 1, m - 1] / float(m)
+
+
+def _local_bends(xy: np.ndarray, blur_m: float) -> tuple[np.ndarray, float]:
+    """Heading changes on a fixed arc grid, high-passed to reject slow gyro drift."""
+    points, length = _resample_xy_uniform(xy, n_pts=256)
+    samples_per_m = 255.0 / max(length, 20.0)
+    delta = np.diff(gaussian_filter1d(points, blur_m * samples_per_m, axis=0), axis=0)
+    heading = np.unwrap(np.arctan2(delta[:, 1], delta[:, 0]))
+    return heading - gaussian_filter1d(heading, 30.0 * samples_per_m), length
+
+
+@njit(cache=True)
+def _aligned_bend_rms_deg(observed: np.ndarray, mapped: np.ndarray, lag: int = 3) -> float:
+    """Match both profiles in order. A skipped sample still pays its residual."""
+    n = len(observed)
+    prev = np.full(n + 1, np.inf)
+    curr = prev.copy()
+    prev[0] = 0.0
+    penalty = math.radians(3.0) ** 2
+    for i in range(1, n + 1):
+        lo, hi = max(1, i - lag), min(n, i + lag)
+        curr[lo - 1] = np.inf
+        for j in range(lo, hi + 1):
+            curr[j] = (observed[i - 1] - mapped[j - 1]) ** 2 + min(
+                prev[j - 1], penalty + min(curr[j - 1], prev[j]))
+        prev, curr = curr, prev
+    return math.degrees(math.sqrt(prev[n] / n))
+
+
+def _refine_endpoints(
+    graph: RoadGraph, edges: list[int], start: float, end: float, observed: np.ndarray,
+) -> tuple[float, float]:
+    """Refine the two clip boundaries within their edges by a single affine arc fit.
+
+    A coarse scale bin can displace sharp turns by several metres. Only the
+    offset and scale can move here, never the order or individual turn times.
+    """
+    last_len = float(graph.edge_length[edges[-1]])
+    lo, hi = max(0.0, start - 18.0), min(last_len, end + 18.0)
+    xy, _ = _route_enu_xy(graph, edges, lo, hi)
+    bends, length = _local_bends(xy, 6.5)
+    if length < 100.0:
+        return start, end
+    u = (np.arange(len(bends)) + 0.5) / len(bends)
+    best_start, best_end = start, end
+    for step in (5.0, 1.25):
+        offsets = np.arange(-3, 4) * step
+        starts = np.clip(best_start + offsets, lo, min(start + 18.0, graph.edge_length[edges[0]]))
+        ends = np.clip(best_end + offsets, max(0.0, end - 18.0), hi)
+        left = (starts[:, None, None] - lo) * (1.0 - u)
+        right = (ends[None, :, None] - hi) * u
+        predicted = np.interp(u + (left + right) / length, u, bends)
+        loss = np.mean((predicted - observed) ** 2, axis=-1)
+        loss += 0.000002 * ((starts[:, None] - start)**2 + (ends - end)**2)
+        i, j = np.unravel_index(loss.argmin(), loss.shape)
+        best_start, best_end = float(starts[i]), float(ends[j])
+    # Resolve residual lag on the last leg without independently sliding bends.
+    estimates = np.clip(best_end + np.arange(-3, 4) * 3.0, max(0.0, end - 18.0), hi)
+    left = (best_start - lo) * (1.0 - u)
+    predicted = np.interp(u + (left + (estimates[:, None] - hi) * u) / length, u, bends)
+    errors = [_aligned_bend_rms_deg(observed, row) for row in predicted]
+    loss = np.square(errors) + 0.008 * np.square(estimates - best_end)
+    return best_start, float(estimates[np.argmin(loss)])
+
+
+def _stage3_continuous_map_score(
     ghost_resampled: np.ndarray,
     ghost_len: float,
     cand_xy: np.ndarray,
     cand_param_s: np.ndarray | None = None,
-    phase_pad: int = 1,
-) -> tuple[float, float]:
-    """Compute exact 2D similarity-invariant shape + unwrapped heading-profile fit.
+    allow_warp_band: int = 5,
+) -> dict[str, float]:
+    """Stage 3 Continuous Monotonic MAP verifier with proper scale & FOV regularization.
 
     Combines:
-      1. Proper SO(2) 2D Procrustes alignment normalized by spatial radius (no length bias!).
-      2. Symmetric phase-tolerant 64-point unwrapped heading-profile fit allowing small
-         camera-FOV yaw gain ``gamma in [0.86, 1.16]``.
+      1. Proper SO(2) 2D Procrustes alignment normalized by spatial radius + log-scale prior.
+      2. Strictly monotonic Sakoe-Chiba banded DTW on unwrapped heading profiles with bounded
+         FOV gain ``gamma in [0.85, 1.18]`` and regularized ``(gamma - 1)^2``.
     """
     n_pts = len(ghost_resampled)
     if cand_param_s is not None and len(cand_param_s) == len(cand_xy):
         cand_rs, cand_len = _resample_xy_by_param(cand_xy, cand_param_s, n_pts=n_pts)
     else:
         cand_rs, cand_len = _resample_xy_uniform(cand_xy, n_pts=n_pts)
+
+    bad = {
+        "score": -35.0,
+        "rms_m": 999.0,
+        "rel_shape_err": 1.0,
+        "heading_mae": 3.14,
+        "opt_scale": 1.0,
+        "opt_gamma": 1.0,
+        "cand_len": cand_len,
+    }
     if cand_len < 20.0 or ghost_len < 20.0:
-        return -25.0, 999.0
+        return bad
 
     ratio = cand_len / ghost_len
-    if ratio < 0.40 or ratio > 3.20:
-        return -20.0, 999.0
+    if ratio < 0.38 or ratio > 3.10:
+        return bad
 
-    # 1. Exact SO(2) 2D Procrustes alignment (rotation + translation + scale, NO reflections)
-    g_mean = ghost_resampled.mean(axis=0)
-    c_mean = cand_rs.mean(axis=0)
-    G = ghost_resampled - g_mean
-    C = cand_rs - c_mean
+    # Estimate a bounded yaw drift and FOV gain jointly. Robust reweighting
+    # stops a slightly displaced corner from explaining the drift of the clip.
+    dg = np.diff(ghost_resampled, axis=0)
+    dc = np.diff(cand_rs, axis=0)
+    hg = np.unwrap(np.arctan2(dg[:, 1], dg[:, 0]))
+    hc = np.unwrap(np.arctan2(dc[:, 1], dc[:, 0]))
+    hg -= hg.mean()
+    hc -= hc.mean()
+    u = np.linspace(-0.5, 0.5, len(hg))
+    design = np.column_stack((hg, u, np.ones_like(u)))
+    weights = np.ones_like(u)
+    priors = np.diag([2.0, 0.30, 0.0])
+    for _ in range(3):
+        wt = design.T * weights
+        gain, slope, offset = np.linalg.solve(wt @ design + priors, wt @ (hc - hg))
+        gamma = 1.0 + float(np.clip(gain, -0.15, 0.18))
+        beta = float(np.clip(slope, -0.70, 0.70))
+        hg_s = gamma * hg + beta * u
+        weights = 0.18 / np.maximum(0.18, np.abs(hc - hg_s - offset))
 
+    ds = np.hypot(*dg.T)
+    corrected = np.column_stack((ds * np.cos(hg_s), ds * np.sin(hg_s)))
+    G = np.vstack((np.zeros(2), np.cumsum(corrected, axis=0)))
+    G -= G.mean(axis=0)
+    C = cand_rs - cand_rs.mean(axis=0)
     g_var = float(np.sum(G * G))
     c_var = float(np.sum(C * C))
     if g_var < 1e-6 or c_var < 1e-6:
-        return -15.0, 999.0
+        return bad
 
     H = G.T @ C
     U, S, Vt = np.linalg.svd(H)
@@ -1391,133 +1527,161 @@ def _procrustes_shape_score(
         S[-1] *= -1.0
         R = Vt.T @ U.T
 
-    opt_scale = float(np.clip(np.sum(S) / g_var, 0.45, 2.80))
+    opt_scale = float(np.clip(np.sum(S) / g_var, 0.45, 3.10))
     aligned = (G @ R.T) * opt_scale
     diff = aligned - C
     rms_m = float(math.sqrt(float(np.mean(np.sum(diff * diff, axis=1)))))
 
-    # Normalize by candidate spatial RMS radius (scale-invariant, zero long-route bias!)
     c_radius = max(math.sqrt(c_var / float(n_pts)), 25.0)
     rel_shape_err = rms_m / c_radius
-    shape_ll = -12.0 * math.log(1.0 + (rel_shape_err / 0.055) ** 2)
+    # A monocular speed estimate has a broad global scale prior.
+    scale_prior_ll = -1.6 * (math.log(max(opt_scale, 0.3)) / 0.60) ** 2
+    shape_ll = -12.5 * math.log(1.0 + (rel_shape_err / 0.055) ** 2) + scale_prior_ll
 
-    # 2. Symmetric phase-tolerant unwrapped heading match with small FOV gain gamma in [0.86, 1.16]
-    dg = np.diff(ghost_resampled, axis=0)
-    dc = np.diff(cand_rs, axis=0)
-    hg = np.unwrap(np.arctan2(dg[:, 1], dg[:, 0]))
-    hc = np.unwrap(np.arctan2(dc[:, 1], dc[:, 0]))
-    hg_c = hg - float(np.mean(hg))
-    hc_c = hc - float(np.mean(hc))
+    hc_c = hc
 
-    denom = float(np.dot(hg_c, hg_c))
-    if denom > 1e-5:
-        gamma = float(np.clip(np.dot(hg_c, hc_c) / denom, 0.86, 1.16))
-    else:
-        gamma = 1.0
-    hg_s = gamma * hg_c
-    if phase_pad <= 0:
-        h_err = np.abs(hg_s - hc_c)
-    else:
-        m_h = len(hg_s)
-        fwd_err = np.empty(m_h, dtype=np.float64)
-        rev_err = np.empty(m_h, dtype=np.float64)
-        for j in range(m_h):
-            lo = max(0, j - phase_pad)
-            hi = min(m_h, j + phase_pad + 1)
-            fwd_err[j] = float(np.min(np.abs(hg_s[j] - hc_c[lo:hi])))
-            rev_err[j] = float(np.min(np.abs(hc_c[j] - hg_s[lo:hi])))
-        h_err = 0.5 * (fwd_err + rev_err)
-    h_mae = float(np.mean(h_err))
-    h_p88 = float(np.percentile(h_err, 88))
+    # Strictly monotonic DTW (replaces non-monotonic independent phase shifts!)
+    h_dtw_mae, warp_frac = _monotonic_heading_dtw_numba(hg_s, hc_c, band=allow_warp_band)
+    # Direct pointwise P88 check prevents extreme local shape distortion
+    h_pt_err = np.abs(hg_s - hc_c)
+    h_p88 = float(np.percentile(h_pt_err, 88))
+    gamma_prior_ll = -1.2 * ((gamma - 1.0) / 0.14) ** 2 - 0.8 * (beta / 0.50) ** 2
+
     heading_ll = (
-        -9.5 * math.log(1.0 + (h_mae / 0.14) ** 2)
-        - 6.5 * math.log(1.0 + (h_p88 / 0.23) ** 2)
+        -11.0 * math.log(1.0 + (h_dtw_mae / 0.13) ** 2)
+        - 5.0 * math.log(1.0 + (h_p88 / 0.25) ** 2)
+        - 1.8 * warp_frac
+        + gamma_prior_ll
     )
 
-    return shape_ll + heading_ll, rms_m
+    return {
+        "score": float(shape_ll + heading_ll),
+        "rms_m": round(rms_m, 2),
+        "rel_shape_err": round(rel_shape_err, 4),
+        "heading_mae": round(h_dtw_mae, 4),
+        "opt_scale": round(opt_scale, 3),
+        "opt_gamma": round(gamma, 3),
+        "drift_rad": round(beta, 4),
+        "cand_len": round(cand_len, 1),
+    }
 
 
-def match_trajectory_to_osm(
+def _select_anchors(
+    turns: list[dict[str, Any]],
+    step_rb: np.ndarray,
+    n_steps: int,
+    causal: bool,
+    max_anchors: int = 3,
+) -> list[dict[str, Any]]:
+    """Select high-information-gain anchor turn(s).
+
+    In ``causal=True`` (LIVE mode), picks ONLY the single earliest clean turn WITHOUT
+    consulting ``n_steps`` so identical prefixes always choose the exact same anchor!
+    In ``causal=False`` (OFFLINE mode), picks up to ``max_anchors`` well-spaced turns.
+    """
+    if not turns:
+        return []
+
+    if causal:
+        # Strict prefix-invariant selection: first clean 30..140 deg turn with >= 2 steps after it
+        for tr in turns:
+            st = int(tr["step"])
+            ang = abs(float(tr["angle_deg"]))
+            if st <= n_steps - 2 and 30.0 <= ang <= 140.0 and float(step_rb[st]) < 0.50:
+                return [tr]
+        for tr in turns:
+            st = int(tr["step"])
+            if st <= n_steps - 2 and abs(float(tr["angle_deg"])) >= 25.0:
+                return [tr]
+        return []
+
+    # Offline: score every turn by geometric sharpness & non-roundabout clarity, pick up to 3 well-spaced
+    scored: list[tuple[float, dict[str, Any]]] = []
+    for tr in turns:
+        st = int(tr["step"])
+        if st > n_steps - 3:
+            continue
+        ang = abs(float(tr["angle_deg"]))
+        if ang < 25.0:
+            continue
+        in_rb = float(step_rb[st]) >= 0.45
+        # Ideal single-junction anchor: 45..130 deg, outside roundabout, early-to-mid clip
+        info = 0.0
+        if 35.0 <= ang <= 135.0:
+            info += 3.0 + min(2.0, (ang - 35.0) / 45.0)
+        elif ang > 135.0:
+            info += 3.5  # hairpins are rare and super informative!
+        else:
+            info += 1.5
+        if in_rb:
+            info -= 2.2
+        # Mild preference for earlier anchors (leaves longer forward beam + live snapshots)
+        pos_frac = st / float(max(1, n_steps))
+        if pos_frac <= 0.65:
+            info += 1.0 - 0.8 * pos_frac
+        else:
+            info += 0.2
+        scored.append((info, tr))
+
+    scored.sort(key=lambda pair: -pair[0])
+    # Reserve one long forward leg before enforcing separation.
+    early = next((tr for _, tr in scored if int(tr["step"]) <= 0.45 * n_steps
+                  and abs(float(tr["angle_deg"])) >= 28.0), None)
+    chosen = [early] if early is not None else []
+    min_sep = max(5, n_steps // 6)
+    for _, tr in scored:
+        if len(chosen) >= max_anchors:
+            break
+        st = int(tr["step"])
+        if all(abs(st - int(c["step"])) >= min_sep for c in chosen):
+            chosen.append(tr)
+    return chosen
+
+
+def _run_single_anchor_beam(
     graph: RoadGraph,
-    timestamps: np.ndarray,
-    speed_m_s: np.ndarray,
-    yaw_rate_rad_s: np.ndarray,
-    is_roundabout: np.ndarray | None = None,
-    is_tunnel: np.ndarray | None = None,
-    beam_width: int = 22000,
-    scale_grid: tuple[float, ...] = (
-        0.60, 0.65, 0.70, 0.75, 0.80, 0.86, 0.92, 0.99,
-        1.06, 1.14, 1.22, 1.31, 1.41, 1.52, 1.64, 1.78,
-    ),
-    top_k: int = 5,
-    max_snapshots: int = 90,
-    max_snap_pts: int = 260,
-    use_road_width_prior: bool = False,
-    seed: int = 42,
+    motion: dict[str, Any],
+    anchor_turn: dict[str, Any] | None,
+    node_in_offsets: np.ndarray,
+    node_in_edges: np.ndarray,
+    edge_width_scale: np.ndarray,
+    forbidden_packed: np.ndarray,
+    comp_in: np.ndarray,
+    comp_out: np.ndarray,
+    comp_turn: np.ndarray,
+    scales: np.ndarray,
+    beam_width: int,
+    use_road_width_prior: bool,
+    causal: bool,
+    capture_snapshots: bool,
+    max_snapshots: int,
+    max_snap_pts: int,
+    seed: int,
 ) -> dict[str, Any]:
-    """Localize a GPS-free trajectory on ``graph`` via Turn-Anchored Multi-Scale Beam Search."""
-    t0 = time.perf_counter()
-
-    motion = build_motion_steps(
-        timestamps=timestamps,
-        speed_m_s=speed_m_s,
-        yaw_rate_rad_s=yaw_rate_rad_s,
-        is_roundabout=is_roundabout,
-        is_tunnel=is_tunnel,
-    )
+    """Run parent-pointer forward beam search from one anchor (with strict coverage tracking)."""
     step_ds = motion["step_ds"]
     step_cum_theta = motion["step_cum_theta"]
     step_time = motion["step_time"]
     step_rb = motion["step_rb"]
     step_tun = motion["step_tun"]
-    turns = motion["detected_turns"]
     n_steps = len(step_ds)
 
-    # Pick anchor = earliest clean NON-roundabout single-junction turn (32..128 deg) with >= 45% route left.
-    # Avoids anchoring halfway inside a multi-edge roundabout or merged 180-deg compound double-turn!
-    anchor_turn = None
-    for tr in turns:
-        st_idx = int(tr["step"])
-        if (
-            st_idx <= int(n_steps * 0.55)
-            and 32.0 <= abs(tr["angle_deg"]) <= 128.0
-            and float(step_rb[st_idx]) < 0.45
-        ):
-            anchor_turn = tr
-            break
-    if anchor_turn is None:
-        for tr in turns:
-            if tr["step"] <= int(n_steps * 0.65) and 32.0 <= abs(tr["angle_deg"]) <= 128.0:
-                anchor_turn = tr
-                break
-    if anchor_turn is None:
-        for tr in turns:
-            if tr["step"] <= n_steps - 4 and 26.0 <= abs(tr["angle_deg"]) <= 145.0:
-                anchor_turn = tr
-                break
-    if anchor_turn is None:
-        for tr in turns:
-            if tr["step"] <= n_steps - 4 and abs(tr["angle_deg"]) >= 26.0:
-                anchor_turn = tr
-                break
-
-    t_pf0 = time.perf_counter()
-
-    # Precompute reverse CSR adjacency & road-width optical-flow prior ONCE
-    node_in_offsets, node_in_edges = _build_reverse_adjacency(graph)
-    edge_width_scale = (
-        _compute_edge_width_scale(graph)
-        if use_road_width_prior
-        else np.ones(graph.num_edges, dtype=np.float32)
-    )
-
-    if anchor_turn is not None:
+    proposals = anchor_turn.get("proposals") if anchor_turn else None
+    if proposals is not None:
+        k_anchor = int(anchor_turn["step"])
+        anc_in = proposals["in"]
+        anc_out = proposals["out"]
+        anc_pos = proposals.get("pos", np.zeros(len(anc_in), dtype=np.float32))
+        angles = graph.edge_start_heading[anc_out] - graph.edge_end_heading[anc_in]
+        anc_turn = np.arctan2(np.sin(angles), np.cos(angles))
+        anc_turn = np.where(anc_pos > 0, proposals.get("angle", 0.0), anc_turn)
+        anc_score = (-80.0 * proposals["cost"]).astype(np.float32)
+    elif anchor_turn is not None:
         k_anchor = int(anchor_turn["step"])
         target_turn_rad = float(anchor_turn["angle_rad"])
-        # Generous +/- 38 deg tolerance at anchor turn so unknown camera FOV never drops the true turn!
         anc_in, anc_out, anc_pos, anc_turn, anc_score = _enumerate_turn_anchors_numba(
             target_turn_rad,
-            math.radians(38.0),
+            math.radians(36.0),
             graph.node_out_offsets,
             graph.node_out_edges,
             graph.edge_v,
@@ -1528,6 +1692,11 @@ def match_trajectory_to_osm(
             graph.edge_pt_offsets,
             graph.pts_s,
             graph.pts_heading,
+            forbidden_packed,
+            comp_in,
+            comp_out,
+            comp_turn,
+            graph.get_composite_turns()[1],
         )
     else:
         k_anchor = 0
@@ -1537,29 +1706,44 @@ def match_trajectory_to_osm(
         anc_turn = np.empty(0, dtype=np.float32)
         anc_score = np.empty(0, dtype=np.float32)
 
+    # No-anchor fallback: continuous start positions every 40m on long edges (fixes pos=0 highway bug!)
     if len(anc_out) == 0:
         k_anchor = 0
-        anc_in = np.full(graph.num_edges, -1, dtype=np.int32)
-        anc_out = np.arange(graph.num_edges, dtype=np.int32)
-        anc_pos = np.zeros(graph.num_edges, dtype=np.float32)
-        anc_turn = np.zeros(graph.num_edges, dtype=np.float32)
-        anc_score = np.zeros(graph.num_edges, dtype=np.float32)
+        a_in_l: list[int] = []
+        a_out_l: list[int] = []
+        a_pos_l: list[float] = []
+        for e in range(graph.num_edges):
+            elen = float(graph.edge_length[e])
+            a_in_l.append(-1)
+            a_out_l.append(e)
+            a_pos_l.append(0.0)
+            if elen > 70.0:
+                pos_s = 40.0
+                while pos_s < elen - 20.0:
+                    a_in_l.append(e)
+                    a_out_l.append(e)
+                    a_pos_l.append(pos_s)
+                    pos_s += 45.0
+        anc_in = np.array(a_in_l, dtype=np.int32)
+        anc_out = np.array(a_out_l, dtype=np.int32)
+        anc_pos = np.array(a_pos_l, dtype=np.float32)
+        anc_turn = np.zeros(len(a_out_l), dtype=np.float32)
+        anc_score = np.zeros(len(a_out_l), dtype=np.float32)
 
-    # Zero-reference observed heading right BEFORE the anchor turn began (never inside the turn!)
-    if anchor_turn is not None:
-        theta_pre_anchor = float(anchor_turn["pre_heading_rad"])
-    else:
-        theta_pre_anchor = 0.0
+    theta_pre_anchor = float(anchor_turn["pre_heading_rad"]) if (anchor_turn is not None and k_anchor > 0) else 0.0
     obs_rel = step_cum_theta - np.float32(theta_pre_anchor)
 
-    # Causal pre-anchor scoring: only when substantial pre-anchor geometry exists
-    # (e.g., an early roundabout or large bend before the anchor turn — 100% causal!).
+    # Pre-anchor causal scoring when meaningful pre-anchor motion exists (uses strictly steps 0..k_anchor-1!)
     has_rich_pre_anchor = (
-        k_anchor >= 10
+        k_anchor >= 8
         and len(anc_out) > 0
-        and (float(np.max(step_rb[:k_anchor])) > 0.5 or abs(theta_pre_anchor) >= math.radians(70.0))
+        and (
+            float(np.max(step_rb[:k_anchor])) > 0.5
+            or abs(theta_pre_anchor) >= math.radians(55.0)
+            or float(motion["step_cum_abs_theta"][k_anchor - 1]) >= math.radians(85.0)
+        )
     )
-    if has_rich_pre_anchor:
+    if has_rich_pre_anchor and proposals is None:
         pre_ll = _score_pre_anchor_numba(
             anc_in,
             anc_pos,
@@ -1580,25 +1764,16 @@ def match_trajectory_to_osm(
             graph.edge_pt_offsets,
             graph.pts_s,
             graph.pts_heading,
+            forbidden_packed,
         )
         anc_score = anc_score + np.float32(0.55) * pre_ll
 
-    # Expand every anchor across the deterministic multi-scale speed ladder
-    if not use_road_width_prior and len(scale_grid) > 12:
-        # Compact high-precision ladder for calibrated / metric stress tests
-        scales = np.array(
-            (0.68, 0.74, 0.80, 0.86, 0.92, 0.98, 1.05, 1.12, 1.20, 1.29, 1.38, 1.48),
-            dtype=np.float32,
-        )
-    else:
-        scales = np.array(scale_grid, dtype=np.float32)
     n_anc = len(anc_out)
     n_sc = len(scales)
     n_init = n_anc * n_sc
-
-    max_init = max(beam_width * 6, 145000)
+    max_init = max(beam_width * 6, 160_000)
     if n_init > max_init:
-        keep_anc = max(100, max_init // n_sc)
+        keep_anc = max(120, max_init // n_sc)
         best_a = np.argsort(-anc_score)[:keep_anc]
         anc_in = anc_in[best_a]
         anc_out = anc_out[best_a]
@@ -1611,13 +1786,14 @@ def match_trajectory_to_osm(
     b_edge = np.repeat(anc_out, n_sc).astype(np.int32)
     b_pos = np.repeat(anc_pos, n_sc).astype(np.float32)
     b_scale = np.tile(scales, n_anc).astype(np.float32)
+    if proposals is not None:
+        # The coarse walk has already fixed a scale neighborhood for each junction.
+        b_scale += np.repeat(proposals["scale"] - 1.0, n_sc)
     b_score = np.repeat(anc_score, n_sc).astype(np.float32)
-    b_score -= 0.06 * ((b_scale - 1.0) ** 2)
-
+    b_score -= 0.08 * ((b_scale - 1.0) ** 2)
     b_anc_in = np.repeat(anc_in, n_sc).astype(np.int32)
     b_anc_pos = np.repeat(anc_pos, n_sc).astype(np.float32)
-
-    b_h_unw = np.repeat(anc_turn, n_sc).astype(np.float32)
+    b_h_unw = np.repeat(np.where(anc_pos > 0, 0.5 * anc_turn, anc_turn), n_sc).astype(np.float32)
     b_h_bias = np.zeros(n_init, dtype=np.float32)
     b_h_raw = np.empty(n_init, dtype=np.float32)
     for idx_a in range(n_anc):
@@ -1626,61 +1802,65 @@ def match_trajectory_to_osm(
         _, _, h_o = graph.edge_point_at(e_o, pos_o)
         b_h_raw[idx_a * n_sc : (idx_a + 1) * n_sc] = h_o
 
-    # Fill heading ring cleanly:
-    # Slots BEFORE k_anchor hold 0.0 (pre-turn heading); k_anchor slot holds anc_turn (post-turn).
     b_h_ring = np.zeros((n_init, RING_LEN), dtype=np.float32)
     b_h_ring[:, k_anchor % RING_LEN] = b_h_unw
-    # Also mark k_anchor + 1 so smooth turns finishing 1 step after midpoint stay aligned
     if k_anchor + 1 < n_steps:
         b_h_ring[:, (k_anchor + 1) % RING_LEN] = b_h_unw
 
-    b_hist = np.full((n_init, MAX_HIST_EDGES), -1, dtype=np.int32)
-    b_hist[:, 0] = b_edge
-    b_hist_len = np.ones(n_init, dtype=np.int16)
-
-    if n_steps <= max_snapshots:
-        snapshot_steps = list(range(n_steps))
-    else:
-        snapshot_steps = sorted(
-            set(int(v) for v in np.round(np.linspace(0, n_steps - 1, max_snapshots)))
-        )
+    init_edges = b_edge.copy()
+    init_scale = b_scale.copy()
+    arena_parents: list[np.ndarray] = []
+    arena_added: list[np.ndarray] = []
+    arena_added_cnt: list[np.ndarray] = []
 
     snapshots: list[dict[str, Any]] = []
-    city_cloud = _sample_initial_city_cloud(graph, max_snap_pts, seed=seed)
-    city_spread_m = round(graph.radius_km * 680.0, 1)
-    for st in snapshot_steps:
-        if st < k_anchor:
-            snapshots.append(
-                {
-                    "step": int(st),
-                    "time_sec": round(float(step_time[st]), 2),
-                    "ess": float(n_init),
-                    "spread_m": city_spread_m,
-                    "local_confidence_pct": 0.0,
-                    "is_pinpointed": False,
-                    "best_lat": None,
-                    "best_lon": None,
-                    "best_heading_deg": None,
-                    "best_street": "",
-                    "points": city_cloud,
-                }
-            )
-
-    snap_set = set(s for s in snapshot_steps if s >= k_anchor)
+    snap_set: set[int] = set()
     rng = np.random.default_rng(seed)
+    if capture_snapshots:
+        if causal:
+            # Strict prefix invariance: fixed step stride (every 2 steps) NEVER depends on n_steps!
+            snapshot_steps = list(range(0, n_steps, 2))
+            if (n_steps - 1) not in snapshot_steps:
+                snapshot_steps.append(n_steps - 1)
+        elif n_steps <= max_snapshots:
+            snapshot_steps = list(range(n_steps))
+        else:
+            snapshot_steps = sorted(
+                set(int(v) for v in np.round(np.linspace(0, n_steps - 1, max_snapshots)))
+            )
+        city_cloud = _sample_initial_city_cloud(graph, max_snap_pts, seed=seed)
+        city_spread_m = round(graph.radius_km * 680.0, 1)
+        for st in snapshot_steps:
+            if st < k_anchor:
+                snapshots.append(
+                    {
+                        "step": int(st),
+                        "time_sec": round(float(step_time[st]), 2),
+                        "ess": float(n_init),
+                        "spread_m": city_spread_m,
+                        "local_confidence_pct": 0.0,
+                        "is_pinpointed": False,
+                        "best_lat": None,
+                        "best_lon": None,
+                        "best_heading_deg": None,
+                        "best_street": "",
+                        "points": city_cloud,
+                    }
+                )
+        snap_set = set(s for s in snapshot_steps if s >= k_anchor)
 
     n_cur = n_init
     cur_x = np.zeros(n_cur, dtype=np.float32)
     cur_y = np.zeros(n_cur, dtype=np.float32)
-
-    # Forward beam propagation from k_anchor + 1 .. n_steps - 1
     start_k = k_anchor + 1 if k_anchor > 0 else 0
+    total_fwd_steps = max(1, n_steps - start_k)
+    completed_fwd_steps = 0
+    terminated_early = False
+
     for k in range(start_k, n_steps):
         ds_k = float(step_ds[k])
         k_rel = k - k_anchor
-        # Allow gentle scale adaptation every 18 steps (~145 m) on monocular video clips
-        allow_adapt = bool(use_road_width_prior) and (k_rel >= 18) and (k_rel % 18 == 0)
-        allow_bias = bool(use_road_width_prior)
+        allow_adapt = k_rel >= 18 and k_rel % 18 == 0
 
         max_expand = max(n_cur * 5 + 2048, beam_width * 5)
         (
@@ -1693,8 +1873,9 @@ def match_trajectory_to_osm(
             o_h_raw,
             o_h_bias,
             o_h_ring,
-            o_hist,
-            o_hist_len,
+            o_parent,
+            o_added,
+            o_added_cnt,
             o_anc_in,
             o_anc_pos,
             o_x,
@@ -1709,8 +1890,6 @@ def match_trajectory_to_osm(
             b_h_raw,
             b_h_bias,
             b_h_ring,
-            b_hist,
-            b_hist_len,
             b_anc_in,
             b_anc_pos,
             k,
@@ -1720,7 +1899,8 @@ def match_trajectory_to_osm(
             float(step_rb[k]),
             float(step_tun[k]),
             allow_adapt,
-            allow_bias,
+            True,
+            causal,
             graph.node_out_offsets,
             graph.node_out_edges,
             graph.edge_v,
@@ -1736,17 +1916,23 @@ def match_trajectory_to_osm(
             graph.pts_y,
             graph.pts_s,
             graph.pts_heading,
+            forbidden_packed,
             max_expand,
         )
 
         if out_cnt == 0:
+            terminated_early = True
             break
 
-        kept = _dedup_and_prune_beams_numba(out_cnt, o_edge, o_pos, o_scale, o_score, beam_width)
+        kept = _dedup_and_prune_beams_numba(
+            out_cnt, o_edge, o_pos, o_scale, o_score, beam_width, 100.0 if proposals is not None else 12.5
+        )
         n_cur = len(kept)
         if n_cur == 0:
+            terminated_early = True
             break
 
+        completed_fwd_steps += 1
         b_edge = o_edge[kept]
         b_pos = o_pos[kept]
         b_scale = o_scale[kept]
@@ -1755,19 +1941,19 @@ def match_trajectory_to_osm(
         b_h_raw = o_h_raw[kept]
         b_h_bias = o_h_bias[kept]
         b_h_ring = o_h_ring[kept]
-        b_hist = o_hist[kept]
-        b_hist_len = o_hist_len[kept]
         b_anc_in = o_anc_in[kept]
         b_anc_pos = o_anc_pos[kept]
         cur_x = o_x[kept]
         cur_y = o_y[kept]
 
-        # Capture animated Particle Collapse + Live Per-Second Pinpoint snapshot
-        if k in snap_set or k == n_steps - 1:
+        arena_parents.append(o_parent[kept].copy())
+        arena_added.append(o_added[kept].copy())
+        arena_added_cnt.append(o_added_cnt[kept].copy())
+
+        if capture_snapshots and (k in snap_set or k == n_steps - 1):
             sc_shift = b_score - float(np.max(b_score))
             w_arr = np.exp(np.clip(sc_shift, -40.0, 0.0))
-            w_sum = float(np.sum(w_arr))
-            w_norm = w_arr / max(w_sum, 1e-12)
+            w_norm = w_arr / max(float(np.sum(w_arr)), 1e-12)
             ess = float(1.0 / max(float(np.sum(w_norm * w_norm)), 1e-12))
 
             best_x_k = float(cur_x[0])
@@ -1777,20 +1963,20 @@ def match_trajectory_to_osm(
             d2 = dx * dx + dy * dy
             spread_m = float(math.sqrt(max(float(np.sum(w_norm * d2)), 0.0)))
             local_conf_pct = round(float(np.sum(w_norm[d2 <= 180.0 ** 2])) * 100.0, 1)
-            is_pinpointed = (local_conf_pct >= 52.0) or (spread_m <= 280.0)
+            is_pinpointed = (local_conf_pct >= 62.0) and (spread_m <= 260.0)
 
             best_lat_k, best_lon_k = enu_to_latlon(best_x_k, best_y_k, graph.origin_lat, graph.origin_lon)
             best_e_k = int(b_edge[0])
             _, _, h_rad_k = graph.edge_point_at(best_e_k, float(b_pos[0]))
-            # Convert ENU CCW-from-East -> compass CW-from-North degrees (0=N, 90=E)
             compass_deg = round((90.0 - math.degrees(h_rad_k)) % 360.0, 1)
             best_street_k = graph.edge_names[best_e_k].strip() if 0 <= best_e_k < graph.num_edges else ""
 
             cdf = np.cumsum(w_norm)
             cdf[-1] = 1.0
-            u_grid = (np.arange(max_snap_pts) + rng.random()) / float(max_snap_pts)
-            pick = np.searchsorted(cdf, u_grid)
-            pick = np.clip(pick, 0, n_cur - 1)
+            # Deterministic step-seeded sampling so causal LIVE snapshots are 100% prefix invariant!
+            snap_rng = np.random.default_rng(seed + k * 7919) if causal else rng
+            u_grid = (np.arange(max_snap_pts) + snap_rng.random()) / float(max_snap_pts)
+            pick = np.clip(np.searchsorted(cdf, u_grid), 0, n_cur - 1)
             lats, lons = enu_to_latlon(cur_x[pick], cur_y[pick], graph.origin_lat, graph.origin_lon)
             pts = [[round(float(lo), 5), round(float(la), 5)] for lo, la in zip(lons, lats)]
 
@@ -1811,113 +1997,397 @@ def match_trajectory_to_osm(
             )
             snap_set.discard(k)
 
-    # Select spatially diverse top beams for 2D Procrustes + exact backward-leg verification
-    # (prevents 300 scale-clones on a single boulevard from crowding out distinct streets!)
-    refine_indices: list[int] = []
-    pair_counts: dict[tuple[int, int], int] = {}
-    end_counts: dict[int, int] = {}
-    for idx in range(n_cur):
-        pair_key = (int(b_anc_in[idx]), int(b_edge[idx]))
-        end_key = int(b_edge[idx])
-        if pair_counts.get(pair_key, 0) >= 2 or end_counts.get(end_key, 0) >= 5:
-            continue
-        pair_counts[pair_key] = pair_counts.get(pair_key, 0) + 1
-        end_counts[end_key] = end_counts.get(end_key, 0) + 1
-        refine_indices.append(idx)
-        if len(refine_indices) >= 600:
-            break
+    fwd_cov = completed_fwd_steps / float(total_fwd_steps)
+    return {
+        "k_anchor": k_anchor,
+        "theta_pre_anchor": theta_pre_anchor,
+        "obs_rel": obs_rel,
+        "n_init": n_init,
+        "n_cur": 0 if terminated_early else n_cur,
+        "fwd_coverage": float(fwd_cov),
+        "terminated_early": terminated_early,
+        "b_edge": b_edge,
+        "b_pos": b_pos,
+        "b_scale": b_scale,
+        "b_score": b_score,
+        "b_anc_in": b_anc_in,
+        "b_anc_pos": b_anc_pos,
+        "cur_x": cur_x,
+        "cur_y": cur_y,
+        "init_edges": init_edges,
+        "init_scale": init_scale,
+        "arena_parents": arena_parents,
+        "arena_added": arena_added,
+        "arena_added_cnt": arena_added_cnt,
+        "snapshots": snapshots,
+    }
 
-    # Reconstruct step-level post-anchor ghost polyline directly from step_ds & obs_rel
-    fwd_n = n_steps - k_anchor
-    fwd_gx = np.zeros(max(2, fwd_n), dtype=np.float64)
-    fwd_gy = np.zeros(max(2, fwd_n), dtype=np.float64)
-    for fi in range(1, fwd_n):
-        kk = k_anchor + fi
-        hh = float(obs_rel[kk])
-        dd = float(step_ds[kk])
-        fwd_gx[fi] = fwd_gx[fi - 1] + dd * math.cos(hh)
-        fwd_gy[fi] = fwd_gy[fi - 1] + dd * math.sin(hh)
-    fwd_ghost_rs, fwd_ghost_len = _resample_xy_uniform(np.column_stack((fwd_gx, fwd_gy)), n_pts=64)
+
+def _null_probability(fit: dict[str, Any], num_edges: int) -> float:
+    """Null odds for the winning fit versus all represented in-map alternatives.
+
+    More roads mean more chances for a lookalike. Scale the odds with the
+    square root of the search area in edges, discounting correlated roads.
+    Duplicate beams at the same location cannot dilute this null mass.
+    """
+    search_size = math.log(max(1.0, num_edges / 5000.0))
+    # Discount short clips dominated by a single corner. Many independent
+    # turns with consistent local headings can survive poor global scale.
+    evidence = fit.get("turn_support", 3.0)
+    sparse = max(0.0, 3.0 - evidence)
+    rich = min(4.0, max(0.0, evidence - 3.0))
+    # Global RMS and heading drift are correlated over long drives. Discount
+    # their combined penalty only with independent local bend agreement.
+    local_support = np.clip((4.5 - fit["bend_rms_deg"]) / 0.5, 0.0, 1.0)
+    log_odds = (
+        -6.0 + 0.50 * search_size
+        + min(6.0, 5.0 * sparse) * min(1.0, search_size / 2.0)
+        - rich * local_support * max(0.0, min(1.0, (0.17 - fit["heading_mae"]) / 0.05))
+        + 0.10 * max(0.0, -fit["stage3_score"] - 18.0)
+        + 0.25 * max(0.0, math.degrees(fit["heading_mae"]) - 7.0)
+        + 16.0 * max(0.0, fit["rel_shape_err"] - 0.08)
+        + 1.35 * max(0.0, fit["bend_rms_deg"] - 3.0)
+        + 35.0 * max(0.0, 0.95 - fit["coverage_ratio"])
+    )
+    w_null = math.exp(min(log_odds, 30.0))
+    return w_null / (1.0 + w_null)
+
+
+def _can_pinpoint(
+    fit: dict[str, Any], p_null: float, n_eff: float, top1_p: float, n_turns: int,
+) -> bool:
+    """Require both absolute fit and spatial concentration, even with one survivor."""
+    return (
+        n_turns >= 3
+        and fit.get("turn_support", 3.0) >= 2.90
+        and not fit.get("extrapolated", False)
+        and 0.85 < fit.get("opt_gamma", 1.0) < 1.18
+        and fit["heading_mae"] <= math.radians(12.0)
+        and fit["rel_shape_err"] <= 0.095
+        and fit["bend_rms_deg"] <= 4.25
+        and fit["stage3_score"] >= -30.0
+        and fit["coverage_ratio"] >= 0.95
+        and p_null < 0.12
+        and n_eff <= 1.30
+        and top1_p >= 0.80
+    )
+
+
+def match_trajectory_to_osm(
+    graph: RoadGraph,
+    timestamps: np.ndarray,
+    speed_m_s: np.ndarray,
+    yaw_rate_rad_s: np.ndarray,
+    is_roundabout: np.ndarray | None = None,
+    is_tunnel: np.ndarray | None = None,
+    beam_width: int = 18000,
+    scale_grid: tuple[float, ...] = DEFAULT_SCALES,
+    top_k: int = 5,
+    max_snapshots: int = 90,
+    max_snap_pts: int = 260,
+    use_road_width_prior: bool = False,
+    inference_mode: str = "offline",
+    max_anchors: int = 3,
+    seed: int = 42,
+    junction_proposals: dict[str, Any] | None = None,
+    region_num_edges: int | None = None,
+) -> dict[str, Any]:
+    """Localize a GPS-free trajectory on ``graph`` via Multi-Anchor Bidirectional Beam + Stage 3 MAP."""
+    t0 = time.perf_counter()
+    mode_clean = str(inference_mode or "offline").strip().lower()
+    if mode_clean not in ("live", "fixed_lag", "offline"):
+        mode_clean = "offline"
+    is_causal = mode_clean == "live"
+
+    motion = build_motion_steps(
+        timestamps=timestamps,
+        speed_m_s=speed_m_s,
+        yaw_rate_rad_s=yaw_rate_rad_s,
+        is_roundabout=is_roundabout,
+        is_tunnel=is_tunnel,
+        causal=is_causal,
+    )
+    t_pf0 = time.perf_counter()
+    raw_motion = motion
+    speed_factor = 1.0
+    use_screen = (junction_proposals is None and not is_causal and not use_road_width_prior
+                  and region_num_edges is None and graph.num_edges >= 2000 and tuple(scale_grid) == DEFAULT_SCALES)
+    if use_screen:
+        from driftgeist.retrieval import _screen_junctions
+        # At walking-speed VO scales a normal bend may collapse into one step.
+        # Probe car-scale distances only on long clips and retain the original
+        # search if the expanded trace lacks two verifiable maneuvers.
+        moving = np.asarray(speed_m_s)[np.asarray(speed_m_s) >= 0.55]
+        if motion["duration_sec"] >= 90 and len(moving) and np.percentile(moving, 90) < 5.0:
+            factor = min(7.0, 9.0 / float(np.median(moving)))
+            speeds = np.where(np.asarray(speed_m_s) >= 0.55, np.asarray(speed_m_s) * factor, 0.0)
+            expanded = build_motion_steps(timestamps, speeds, yaw_rate_rad_s, is_roundabout, is_tunnel)
+            trial = _screen_junctions(graph, expanded)
+            if trial and trial["cost"][0] < 0.02:
+                motion, speed_factor, junction_proposals = expanded, factor, trial
+        if junction_proposals is None:
+            junction_proposals = _screen_junctions(graph, motion)
+
+    step_ds = motion["step_ds"]
+    step_cum_theta = motion["step_cum_theta"]
+    step_rb = motion["step_rb"]
+    turns = motion["detected_turns"]
+    n_steps = len(step_ds)
+    turn_support = sum(min(1.0, abs(float(t["angle_deg"])) / 60.0) for t in turns)
+
+    node_in_offsets, node_in_edges = graph.get_reverse_adjacency()
+    forbidden_packed = graph.get_forbidden_packed()
+    if junction_proposals is None:
+        comp_in, _, comp_out, comp_turn, _ = graph.get_composite_turns()
+    else:
+        comp_in = comp_out = np.empty(0, dtype=np.int32)
+        comp_turn = np.empty(0, dtype=np.float32)
+    edge_width_scale = (
+        _compute_edge_width_scale(graph)
+        if use_road_width_prior
+        else np.ones(graph.num_edges, dtype=np.float32)
+    )
+
+    scales = np.array(scale_grid, dtype=np.float32)
+
+    anchors = _select_anchors(
+        turns=turns,
+        step_rb=step_rb,
+        n_steps=n_steps,
+        causal=is_causal,
+        max_anchors=1 if is_causal else max(1, int(max_anchors)),
+    )
+    if junction_proposals is not None:
+        # Split the step containing the junction at its observed arc position.
+        # Both legs then start at the junction, with no missing anchor step.
+        arc = np.cumsum(step_ds, dtype=np.float64)
+        scales = np.linspace(0.96, 1.04, 9, dtype=np.float32)
+        anchors = []
+        groups = [junction_proposals, *junction_proposals.get("alternatives", [])]
+        for group in groups[:max(1, max_anchors)]:
+            pivot = group["distance"]
+            k = int(np.clip(np.searchsorted(arc, pivot), 1, n_steps - 2))
+            split = step_ds.copy()
+            split[k - 1] += pivot - arc[k - 1]
+            split[k + 1] += arc[k] - pivot
+            split[k] = 0.0
+            anchors.append({"step": k, "pre_heading_rad": group["pre_heading"] - math.pi / 2,
+                            "proposals": group, "step_ds": split})
+    if not anchors:
+        anchors = [None]  # type: ignore[list-item]
+
+    # Run beam search per anchor (primary anchor gets full beam_width + snapshots; secondary anchors get half)
+    anchor_runs: list[dict[str, Any]] = []
+    for a_idx, anc in enumerate(anchors):
+        bw = beam_width if a_idx == 0 else max(6000, beam_width // 2)
+        run = _run_single_anchor_beam(
+            graph=graph,
+            motion={**motion, "step_ds": anc["step_ds"]} if junction_proposals else motion,
+            anchor_turn=anc,
+            node_in_offsets=node_in_offsets,
+            node_in_edges=node_in_edges,
+            edge_width_scale=edge_width_scale,
+            forbidden_packed=forbidden_packed,
+            comp_in=comp_in,
+            comp_out=comp_out,
+            comp_turn=comp_turn,
+            scales=scales,
+            beam_width=bw,
+            use_road_width_prior=use_road_width_prior,
+            causal=is_causal,
+            capture_snapshots=(a_idx == 0),
+            max_snapshots=max_snapshots,
+            max_snap_pts=max_snap_pts,
+            seed=seed + a_idx * 97,
+        )
+        run["step_ds"] = anc["step_ds"] if junction_proposals else step_ds
+        anchor_runs.append(run)
+
+    primary_run = anchor_runs[0]
+    snapshots = primary_run["snapshots"]
     full_ghost_rs, full_ghost_len = _resample_xy_uniform(motion["ghost_xy"], n_pts=64)
-
-    refined_entries: list[dict[str, Any]] = []
-    proc_pad = 3 if use_road_width_prior else 0
     ew_for_proc = edge_width_scale if use_road_width_prior else None
+    observed_bends, _ = _local_bends(motion["ghost_xy"], 6.5)
 
-    for i in refine_indices:
-        hlen = int(b_hist_len[i])
-        fwd_edges = [int(b_hist[i, j]) for j in range(hlen) if b_hist[i, j] >= 0]
-        sc_i = float(b_scale[i])
-        anc_in_e = int(b_anc_in[i])
-        anc_p = float(b_anc_pos[i])
+    # ---- STAGE 3: BIDIRECTIONAL BACKWARD BEAM + CONTINUOUS MONOTONIC MAP VERIFICATION ----
+    refined_entries: list[dict[str, Any]] = []
+    best_coverage_seen = 0.0
+    seen_route_sigs: set[tuple[tuple[int, ...], int]] = set()
 
-        # Pure post-anchor 2D Procrustes shape match (optical-flow parameterized for video!)
-        fwd_xy, fwd_s_opt = _route_enu_xy(
-            graph, fwd_edges, start_pos_m=anc_p, end_pos_m=float(b_pos[i]), edge_width_scale=ew_for_proc
-        )
-        fwd_shape_ll, fwd_rms_m = _procrustes_shape_score(
-            fwd_ghost_rs, fwd_ghost_len, fwd_xy, cand_param_s=fwd_s_opt if use_road_width_prior else None, phase_pad=proc_pad
-        )
+    for run in anchor_runs:
+        fwd_cov = float(run["fwd_coverage"])
+        best_coverage_seen = max(best_coverage_seen, fwd_cov)
+        # Bug #1 COMPLETE-TRAJECTORY COVERAGE INVARIANT: reject early-dead runs (< 92% coverage)!
+        if run["terminated_early"] or run["n_cur"] == 0 or fwd_cov < 0.92:
+            continue
 
-        prefix_edges, start_pos_m, back_score = _trace_backward_leg(
-            graph,
-            node_in_offsets,
-            node_in_edges,
-            anc_in_e,
-            anc_p,
-            step_ds,
-            step_cum_theta,
-            step_rb,
-            theta_pre_anchor,
-            k_anchor,
-            sc_i,
-            edge_width_scale,
-        )
+        k_anc = int(run["k_anchor"])
+        theta_pre = float(run["theta_pre_anchor"])
+        obs_rel = run["obs_rel"]
+        n_cur = int(run["n_cur"])
+        b_edge = run["b_edge"]
+        b_pos = run["b_pos"]
+        b_scale = run["b_scale"]
+        b_score = run["b_score"]
+        b_anc_in = run["b_anc_in"]
+        b_anc_pos = run["b_anc_pos"]
+        cur_x = run["cur_x"]
+        cur_y = run["cur_y"]
 
-        if prefix_edges and fwd_edges and prefix_edges[-1] == fwd_edges[0]:
-            full_edges = prefix_edges + fwd_edges[1:]
-        else:
-            full_edges = prefix_edges + fwd_edges
+        # Normalize beam score by number of forward steps so multi-anchor runs are comparable!
+        fwd_steps_cnt = max(1, n_steps - (k_anc + 1 if k_anc > 0 else 0))
 
-        full_xy, full_s_opt = _route_enu_xy(
-            graph, full_edges, start_pos_m=start_pos_m, end_pos_m=float(b_pos[i]), edge_width_scale=ew_for_proc
-        )
-        full_shape_ll, full_rms_m = _procrustes_shape_score(
-            full_ghost_rs, full_ghost_len, full_xy, cand_param_s=full_s_opt if use_road_width_prior else None, phase_pad=proc_pad
-        )
+        # Select spatially diverse top beams from this anchor
+        refine_indices: list[int] = []
+        pair_counts: dict[tuple[int, int], int] = {}
+        end_counts: dict[int, int] = {}
+        max_ref = 260 if len(anchor_runs) == 1 else 150
+        if region_num_edges is not None or junction_proposals:
+            max_ref = 135 if junction_proposals else 60
+        # Reserve a finalist per screened junction before allowing near-duplicate
+        # beam states at a single location to consume the verification budget.
+        order = np.arange(n_cur)
+        if junction_proposals is not None:
+            _, first = np.unique(b_anc_in, return_index=True)
+            order = np.concatenate((np.sort(first), np.setdiff1d(order, first)))
+        for idx in order:
+            pair_key = (int(b_anc_in[idx]), int(b_edge[idx]))
+            end_key = int(b_edge[idx])
+            if (pair_counts.get(pair_key, 0) >= (6 if junction_proposals else 2)
+                    or end_counts.get(end_key, 0) >= (10 if junction_proposals else 4)):
+                continue
+            pair_counts[pair_key] = pair_counts.get(pair_key, 0) + 1
+            end_counts[end_key] = end_counts.get(end_key, 0) + 1
+            refine_indices.append(idx)
+            if len(refine_indices) >= max_ref:
+                break
 
-        if use_road_width_prior:
-            # For monocular video, b_score already incorporates causal pre-anchor approach + road-width scaling + bias settling;
-            # Procrustes acts as a calibrated global shape verifier without letting straight roads override matched roundabouts.
-            total_score = float(b_score[i]) * 1.00 + 0.18 * fwd_shape_ll + 0.22 * full_shape_ll
-        else:
-            total_score = float(b_score[i]) * 0.45 + 0.65 * fwd_shape_ll + 0.35 * full_shape_ll + 0.5 * back_score
-        refined_entries.append(
-            {
-                "idx": i,
-                "score": total_score,
-                "shape_rms_m": round(min(fwd_rms_m, full_rms_m), 1),
-                "x": float(cur_x[i]),
-                "y": float(cur_y[i]),
-                "scale": sc_i,
-                "edge_ids": full_edges,
-                "start_pos_m": start_pos_m,
-                "end_pos_m": float(b_pos[i]),
-            }
-        )
+        warp_band = 6 if use_road_width_prior else 4
+
+        for i in refine_indices:
+            fwd_edges, root_idx = _reconstruct_arena_edges(
+                i,
+                run["init_edges"],
+                run["arena_parents"],
+                run["arena_added"],
+                run["arena_added_cnt"],
+            )
+            sc_i = float(run["init_scale"][root_idx])
+            anc_in_e = int(b_anc_in[i])
+            anc_p = float(b_anc_pos[i])
+
+            prefix_edges, start_pos_m, back_score, back_cov = _trace_backward_beam_leg(
+                graph=graph,
+                node_in_offsets=node_in_offsets,
+                node_in_edges=node_in_edges,
+                anchor_in_edge=anc_in_e,
+                anchor_pos_m=anc_p,
+                step_ds=run["step_ds"],
+                step_cum_theta=step_cum_theta,
+                step_rb=step_rb,
+                theta_pre_anchor=(float(step_cum_theta[k_anc]) if anc_p > 0 else theta_pre),
+                k_anchor=k_anc,
+                scale=sc_i,
+                edge_width_scale=edge_width_scale,
+                vary_scale=junction_proposals is None,
+            )
+
+            covered_steps = fwd_cov * fwd_steps_cnt + back_cov * k_anc
+            total_cov = (covered_steps + int(junction_proposals is not None)) / float(max(1, n_steps))
+            if total_cov < 0.90:
+                continue
+
+            if prefix_edges and fwd_edges and prefix_edges[-1] == fwd_edges[0]:
+                full_edges = prefix_edges + fwd_edges[1:]
+            else:
+                full_edges = prefix_edges + fwd_edges
+
+            if not full_edges:
+                continue
+
+            # Deduplicate identical reconstructed routes across multiple anchors!
+            bin_m = 3.0 if junction_proposals else 12.0
+            sig = (tuple(full_edges), int(float(b_pos[i]) / bin_m))
+            if sig in seen_route_sigs:
+                continue
+            seen_route_sigs.add(sig)
+
+            end_pos_m = float(b_pos[i])
+            x, y = float(cur_x[i]), float(cur_y[i])
+            if not use_road_width_prior:
+                start_pos_m, end_pos_m = _refine_endpoints(
+                    graph, full_edges, start_pos_m, end_pos_m, observed_bends
+                )
+                x, y, _ = graph.edge_point_at(full_edges[-1], end_pos_m)
+            full_xy, full_s_opt = _route_enu_xy(
+                graph, full_edges, start_pos_m=start_pos_m, end_pos_m=end_pos_m, edge_width_scale=ew_for_proc
+            )
+            full_map = _stage3_continuous_map_score(
+                full_ghost_rs,
+                full_ghost_len,
+                full_xy,
+                cand_param_s=full_s_opt if use_road_width_prior else None,
+                allow_warp_band=warp_band,
+            )
+
+            # Length-normalized combined beam + Stage 3 MAP score (strictly comparable across anchors!)
+            beam_per_step = (float(b_score[i]) + back_score) / float(max(1, n_steps))
+            beam_scaled = beam_per_step * min(float(n_steps), 60.0)
+            map_bends, _ = _local_bends(full_xy, 6.5)
+            # Match both the smoothing radius and the high-pass scale in map metres.
+            observed, _ = _local_bends(motion["ghost_xy"] * (full_map["cand_len"] / full_ghost_len), 6.5)
+            bend_rms = _aligned_bend_rms_deg(observed, map_bends)
+            total_score = (full_map["score"] + 0.12 * beam_scaled
+                           - 18.0 * math.log1p((bend_rms / 3.5) ** 2))
+
+            refined_entries.append(
+                {
+                    "score": float(total_score),
+                    "stage3_score": float(full_map["score"]),
+                    "turn_support": turn_support,
+                    "extrapolated": speed_factor != 1.0,
+                    "bend_rms_deg": bend_rms,
+                    "shape_rms_m": float(full_map["rms_m"]),
+                    "rel_shape_err": float(full_map["rel_shape_err"]),
+                    "heading_mae": float(full_map["heading_mae"]),
+                    "opt_gamma": float(full_map["opt_gamma"]),
+                    "coverage_ratio": float(total_cov),
+                    "x": x,
+                    "y": y,
+                    "scale": speed_factor * (sc_i if use_road_width_prior else full_map["cand_len"] / full_ghost_len),
+                    "edge_ids": full_edges,
+                    "start_pos_m": start_pos_m,
+                    "end_pos_m": end_pos_m,
+                }
+            )
 
     refined_entries.sort(key=lambda r: r["score"], reverse=True)
+    if junction_proposals is not None:
+        # Multiple scale probes can converge on the same road sequence after
+        # endpoint refinement. They are one hypothesis, not independent votes.
+        unique_routes = {}
+        for r in refined_entries:
+            unique_routes.setdefault(tuple(r["edge_ids"]), r)
+        refined_entries = list(unique_routes.values())
     pf_ms = (time.perf_counter() - t_pf0) * 1000.0
 
-    # Compute calibrated posterior weights across refined beams & cluster within 140 m
+    # ---- CALIBRATED SPATIAL POSTERIOR WITH EXPLICIT OUT-OF-MAP NULL HYPOTHESIS ----
     candidates: list[dict[str, Any]] = []
-    if refined_entries:
-        max_sc = refined_entries[0]["score"]
-        raw_w = [math.exp(max(-40.0, r["score"] - max_sc)) for r in refined_entries]
-        sum_rw = sum(raw_w) or 1.0
-        for r, rw in zip(refined_entries, raw_w):
-            r["weight"] = rw / sum_rw
+    p_25 = 0.0
+    p_100 = 0.0
+    p_1000 = 0.0
+    p_null = 1.0
+    n_eff = 0.0
+    out_of_map = False
 
+    if refined_entries:
+        # Normalize provisionally within the map. Determine the null probability
+        # from the actual winning spatial mode, before clipping output to top_k.
+        max_sc = refined_entries[0]["score"]
+        for r in refined_entries:
+            r["weight"] = math.exp(max(-40.0, (r["score"] - max_sc) / 1.35))
+
+        # Spatial clustering (140 m radius) preserving multi-modal symmetric corridors!
         clusters: list[dict[str, Any]] = []
         r2 = 140.0 ** 2
         for r in refined_entries:
@@ -1930,106 +2400,170 @@ def match_trajectory_to_osm(
                     cl["count"] += 1
                     assigned = True
                     break
-            if not assigned and len(clusters) < top_k * 4:
+            if not assigned:
                 clusters.append({"rep": r, "mass": r["weight"], "count": 1})
 
         clusters.sort(key=lambda c: c["mass"], reverse=True)
-        tot_m = sum(c["mass"] for c in clusters) or 1.0
+        rep0 = clusters[0]["rep"]
+        out_of_map = (rep0["heading_mae"] > 0.62 or rep0["rel_shape_err"] > 0.38
+                      or rep0["coverage_ratio"] < 0.90)
+        p_null = 1.0 if out_of_map else _null_probability(rep0, region_num_edges or graph.num_edges)
+        in_map_mass = 1.0 - p_null
+        norm = in_map_mass / sum(cl["mass"] for cl in clusters)
+        for cl in clusters:
+            cl["mass"] *= norm
+        for r in refined_entries:
+            r["weight"] *= norm
 
-        for rank, cl in enumerate(clusters[:top_k], start=1):
-            rep = cl["rep"]
-            coords = graph.route_to_geojson_coords(
-                rep["edge_ids"],
-                start_pos_m=rep["start_pos_m"],
-                end_pos_m=rep["end_pos_m"],
-            )
-            streets = graph.route_street_names(rep["edge_ids"])
-            end_lat, end_lon = enu_to_latlon(rep["x"], rep["y"], graph.origin_lat, graph.origin_lon)
-            prob_pct = round(100.0 * cl["mass"] / tot_m, 1)
-            timed_pts, exact_dist_m = _build_candidate_timed_points(
-                graph=graph,
-                edge_ids=rep["edge_ids"],
-                start_pos_m=rep["start_pos_m"],
-                end_pos_m=rep["end_pos_m"],
-                timestamps=timestamps,
-                speed_m_s=speed_m_s,
-                edge_width_scale=edge_width_scale,
-                sample_interval_sec=1.0,
-            )
+        # Compute calibrated spatial credible probabilities around rank 1.
+        for r in refined_entries:
+            d = math.hypot(r["x"] - rep0["x"], r["y"] - rep0["y"])
+            if d <= 25.0:
+                p_25 += r["weight"]
+            if d <= 100.0:
+                p_100 += r["weight"]
+            if d <= 1000.0:
+                p_1000 += r["weight"]
 
-            candidates.append(
-                {
-                    "rank": rank,
-                    "confidence_pct": prob_pct,
-                    "score": round(rep["score"], 2),
-                    "particle_count": int(cl["count"]),
-                    "edge_ids": rep["edge_ids"],
-                    "start_pos_m": round(rep["start_pos_m"], 1),
-                    "end_pos_m": round(rep["end_pos_m"], 1),
-                    "matched_dist_m": exact_dist_m if exact_dist_m > 0 else round(motion["total_dist_m"] * rep["scale"], 1),
-                    "est_speed_scale": round(rep["scale"], 3),
-                    "end_lat": round(float(end_lat), 6),
-                    "end_lon": round(float(end_lon), 6),
-                    "street_names": streets[:8],
-                    "geojson_coords": coords,
-                    "timed_points": timed_pts,
-                }
-            )
+        # Effective number of spatially distinct modes N_eff = exp(H) over in-map clusters
+        if in_map_mass > 1e-9:
+            h_ent = 0.0
+            for cl in clusters:
+                pc = cl["mass"] / in_map_mass
+                if pc > 1e-9:
+                    h_ent -= pc * math.log(pc)
+            n_eff = math.exp(h_ent)
 
-    # Anonymity Cutoff Timestamp: earliest snapshot where posterior collapses & stays tight
-    # (either RMS spread <= 260 m OR >= 60% of posterior mass within 180 m of the top vehicle pose)
+        if not out_of_map:
+            for rank, cl in enumerate(clusters[:top_k], start=1):
+                rep = cl["rep"]
+                coords = graph.route_to_geojson_coords(
+                    rep["edge_ids"],
+                    start_pos_m=rep["start_pos_m"],
+                    end_pos_m=rep["end_pos_m"],
+                )
+                streets = graph.route_street_names(rep["edge_ids"])
+                end_lat, end_lon = enu_to_latlon(rep["x"], rep["y"], graph.origin_lat, graph.origin_lon)
+                prob_pct = round(100.0 * cl["mass"], 1)
+                timed_pts, exact_dist_m = _build_candidate_timed_points(
+                    graph=graph,
+                    edge_ids=rep["edge_ids"],
+                    start_pos_m=rep["start_pos_m"],
+                    end_pos_m=rep["end_pos_m"],
+                    timestamps=timestamps,
+                    speed_m_s=speed_m_s,
+                    edge_width_scale=edge_width_scale,
+                    sample_interval_sec=1.0,
+                )
+                candidates.append(
+                    {
+                        "rank": rank,
+                        "confidence_pct": prob_pct,
+                        "score": round(rep["score"], 2),
+                        "stage3_score": round(rep["stage3_score"], 2),
+                        "bend_rms_deg": round(rep["bend_rms_deg"], 2),
+                        "shape_rms_m": round(rep["shape_rms_m"], 1),
+                        "rel_shape_err": rep["rel_shape_err"],
+                        "heading_mae_deg": round(math.degrees(rep["heading_mae"]), 1),
+                        "coverage_pct": round(100.0 * rep["coverage_ratio"], 1),
+                        "particle_count": int(cl["count"]),
+                        "edge_ids": rep["edge_ids"],
+                        "start_pos_m": round(rep["start_pos_m"], 1),
+                        "end_pos_m": round(rep["end_pos_m"], 1),
+                        "matched_dist_m": exact_dist_m if exact_dist_m > 0 else round(motion["total_dist_m"] * rep["scale"], 1),
+                        "est_speed_scale": round(rep["scale"], 3),
+                        "est_fov_gamma": round(rep["opt_gamma"], 3),
+                        "end_lat": round(float(end_lat), 6),
+                        "end_lon": round(float(end_lon), 6),
+                        "street_names": streets[:8],
+                        "geojson_coords": coords,
+                        "timed_points": timed_pts,
+                    }
+                )
+    else:
+        out_of_map = True
+
+    # Anonymity Cutoff Timestamp (computed ONLY from causal snapshots when in-map!)
     cutoff_time_sec: float | None = None
     cutoff_step: int | None = None
-    for snap in snapshots:
-        snap_locked = (snap["spread_m"] <= 260.0) or (snap.get("local_confidence_pct", 0.0) >= 60.0)
-        snap_lost = (snap["spread_m"] > 450.0) and (snap.get("local_confidence_pct", 0.0) < 38.0)
-        if snap_locked and cutoff_time_sec is None:
-            cutoff_time_sec = round(float(snap["time_sec"]), 1)
-            cutoff_step = int(snap["step"])
-        elif snap_lost:
-            cutoff_time_sec = None
-            cutoff_step = None
+    if not out_of_map and p_null < 0.60:
+        for snap in snapshots:
+            snap_locked = (snap["spread_m"] <= 260.0) or (snap.get("local_confidence_pct", 0.0) >= 62.0)
+            snap_lost = (snap["spread_m"] > 450.0) and (snap.get("local_confidence_pct", 0.0) < 38.0)
+            if snap_locked and cutoff_time_sec is None:
+                cutoff_time_sec = round(float(snap["time_sec"]), 1)
+                cutoff_step = int(snap["step"])
+            elif snap_lost:
+                cutoff_time_sec = None
+                cutoff_step = None
 
     top1_conf = candidates[0]["confidence_pct"] if candidates else 0.0
     top2_conf = candidates[1]["confidence_pct"] if len(candidates) > 1 else 0.0
     margin_pct = round(max(0.0, top1_conf - top2_conf), 1)
     final_spread = float(snapshots[-1]["spread_m"]) if snapshots else 9999.0
-    final_local_conf = float(snapshots[-1].get("local_confidence_pct", 0.0)) if snapshots else 0.0
 
-    if (
-        (top1_conf >= 70.0 and margin_pct >= 40.0)
-        or (top1_conf >= 50.0 and (final_spread <= 320.0 or final_local_conf >= 60.0))
+    # Honest State Machine (Zero Fake Locks!)
+    if out_of_map or p_null >= 0.60 or not candidates:
+        status_v2 = "OUT_OF_MAP"
+        lock_status = "OUT_OF_MAP"
+    elif (
+        n_eff >= 1.85
+        and len(candidates) >= 2
+        and (candidates[0]["score"] - candidates[1]["score"]) <= 2.6
+        and candidates[0]["heading_mae_deg"] <= 22.0
     ):
+        status_v2 = "MULTI_MODAL_SYMMETRY"
+        lock_status = "AMBIGUOUS"
+    elif _can_pinpoint(rep0, p_null, n_eff, min(clusters[0]["mass"], p_100), len(turns)):
+        status_v2 = "PINPOINT_LOCK"
         lock_status = "LOCKED"
-    elif top1_conf >= 30.0 or final_spread <= 750.0 or final_local_conf >= 35.0:
+    elif p_100 >= 0.60 and n_eff <= 1.75:
+        status_v2 = "ROAD_IDENTIFIED"
+        lock_status = "CONVERGING"
+    elif p_1000 >= 0.80:
+        status_v2 = "REGION_IDENTIFIED"
         lock_status = "CONVERGING"
     else:
+        status_v2 = "SEARCHING"
         lock_status = "AMBIGUOUS"
 
     total_ms = (time.perf_counter() - t0) * 1000.0
+    coverage_pct = round(100.0 * (candidates[0]["coverage_pct"] / 100.0 if candidates else best_coverage_seen), 1)
 
     return {
         "lock_status": lock_status,
+        "status_v2": status_v2,
+        "inference_mode": mode_clean,
         "top_confidence_pct": top1_conf,
         "margin_over_second_pct": margin_pct,
         "final_spread_m": round(final_spread, 1),
+        "coverage_pct": coverage_pct,
+        "calibration": {
+            "p_25": round(p_25, 4),
+            "p_100": round(p_100, 4),
+            "p_1000": round(p_1000, 4),
+            "p_null": round(p_null, 4),
+            "n_eff_modes": round(n_eff, 2),
+            "top1_p": round(clusters[0]["mass"], 4) if candidates else 0.0,
+        },
         "anonymity_cutoff_sec": cutoff_time_sec,
         "anonymity_cutoff_step": cutoff_step,
-        "anchor_step": int(k_anchor),
-        "anchor_candidates": int(n_init),
-        "n_particles": int(n_init),
+        "anchor_step": int(primary_run["k_anchor"]),
+        "anchors_used": len(anchor_runs),
+        "anchor_candidates": int(sum(r["n_init"] for r in anchor_runs)),
+        "n_particles": int(primary_run["n_init"]),
         "n_steps": int(n_steps),
         "pf_ms": round(pf_ms, 1),
         "total_ms": round(total_ms, 1),
         "map_summary": graph.summary(),
         "motion_summary": {
-            "total_dist_m": motion["total_dist_m"],
+            "total_dist_m": raw_motion["total_dist_m"],
             "duration_sec": motion["duration_sec"],
             "detected_turns": [
-                {k: v for k, v in tr.items() if k not in ("angle_rad", "pre_heading_rad", "turn_start")}
+                {k: v for k, v in tr.items() if k not in ("angle_rad", "pre_heading_rad", "turn_start", "turn_end")}
                 for tr in turns
             ],
-            "ghost_points": motion["ghost_points"],
+            "ghost_points": raw_motion["ghost_points"],
         },
         "candidates": candidates,
         "snapshots": snapshots,
@@ -2041,8 +2575,14 @@ def evaluate_route_match_error(
     gt_x: np.ndarray,
     gt_y: np.ndarray,
     candidate: dict[str, Any],
-) -> dict[str, float]:
-    """Compute exact endpoint error (m) and mean polyline error (m) against ground truth."""
+    overlap_tol_m: float = 25.0,
+) -> dict[str, Any]:
+    """Symmetric bidirectional route-match evaluator catching detours and incomplete matches.
+
+    Preserves ``endpoint_error_m`` and ``mean_route_error_m`` while adding strict
+    ``reverse_route_error_m``, ``symmetric_route_error_m``, ``directed_overlap_pct``,
+    ``startpoint_error_m``, ``length_ratio``, and ``strict_pass``.
+    """
     cos_lat = math.cos(math.radians(graph.origin_lat))
     end_x = float(np.radians(candidate["end_lon"] - graph.origin_lon) * 6371008.8 * cos_lat)
     end_y = float(np.radians(candidate["end_lat"] - graph.origin_lat) * 6371008.8)
@@ -2050,16 +2590,63 @@ def evaluate_route_match_error(
 
     coords = candidate.get("geojson_coords") or []
     if not coords:
-        return {"endpoint_error_m": round(end_err, 2), "mean_route_error_m": round(end_err, 2)}
+        return {
+            "endpoint_error_m": round(end_err, 2),
+            "startpoint_error_m": round(end_err, 2),
+            "mean_route_error_m": round(end_err, 2),
+            "reverse_route_error_m": round(end_err, 2),
+            "symmetric_route_error_m": round(end_err, 2),
+            "directed_overlap_pct": 0.0,
+            "length_ratio": 0.0,
+            "strict_pass": False,
+        }
 
     cand_lons = np.array([c[0] for c in coords], dtype=np.float64)
     cand_lats = np.array([c[1] for c in coords], dtype=np.float64)
     cx = np.radians(cand_lons - graph.origin_lon) * 6371008.8 * cos_lat
     cy = np.radians(cand_lats - graph.origin_lat) * 6371008.8
 
-    dists = np.sqrt((gt_x[:, None] - cx[None, :]) ** 2 + (gt_y[:, None] - cy[None, :]) ** 2)
-    mean_err = float(np.mean(np.min(dists, axis=1)))
+    start_err = math.hypot(float(cx[0]) - float(gt_x[0]), float(cy[0]) - float(gt_y[0]))
+
+    # Resample both GT and candidate uniformly by arc length (every ~10 m) for unbiased bidirectional distance
+    gt_xy = np.column_stack((gt_x, gt_y))
+    cand_xy = np.column_stack((cx, cy))
+    gt_len = float(np.sum(np.hypot(np.diff(gt_x), np.diff(gt_y)))) if len(gt_x) >= 2 else 0.0
+    cand_len = float(np.sum(np.hypot(np.diff(cx), np.diff(cy)))) if len(cx) >= 2 else 0.0
+    n_eval = max(20, min(200, int(max(gt_len, cand_len) / 10.0)))
+    gt_rs, _ = _resample_xy_uniform(gt_xy, n_pts=n_eval)
+    cand_rs, _ = _resample_xy_uniform(cand_xy, n_pts=n_eval)
+
+    dists = np.sqrt((gt_rs[:, 0:1] - cand_rs[None, :, 0]) ** 2 + (gt_rs[:, 1:2] - cand_rs[None, :, 1]) ** 2)
+    gt_to_cand = np.min(dists, axis=1)
+    cand_to_gt = np.min(dists, axis=0)
+
+    fwd_mean = float(np.mean(gt_to_cand))
+    rev_mean = float(np.mean(cand_to_gt))
+    sym_mean = 0.5 * (fwd_mean + rev_mean)
+
+    # Bidirectional overlap: fraction of BOTH GT points within tol of cand AND cand points within tol of GT
+    fwd_ov = float(np.mean(gt_to_cand <= overlap_tol_m))
+    rev_ov = float(np.mean(cand_to_gt <= overlap_tol_m))
+    bi_overlap_pct = round(100.0 * min(fwd_ov, rev_ov), 1)
+    len_ratio = round(cand_len / max(gt_len, 1.0), 3)
+    cov_pct = float(candidate.get("coverage_pct", 100.0))
+
+    strict_pass = bool(
+        end_err <= 25.0
+        and bi_overlap_pct >= 90.0
+        and cov_pct >= 95.0
+        and 0.82 <= len_ratio <= 1.22
+    )
+
     return {
         "endpoint_error_m": round(end_err, 2),
-        "mean_route_error_m": round(mean_err, 2),
+        "startpoint_error_m": round(start_err, 2),
+        "mean_route_error_m": round(sym_mean, 2),
+        "forward_route_error_m": round(fwd_mean, 2),
+        "reverse_route_error_m": round(rev_mean, 2),
+        "symmetric_route_error_m": round(sym_mean, 2),
+        "directed_overlap_pct": bi_overlap_pct,
+        "length_ratio": len_ratio,
+        "strict_pass": strict_pass,
     }

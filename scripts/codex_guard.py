@@ -105,6 +105,7 @@ def main() -> int:
         "exec",
         "-m", args.model,
         "-c", f'model_reasoning_effort="{args.effort}"',
+        "-c", 'approval_policy="never"',
         "-s", args.sandbox,
         "-C", args.cwd,
         "--skip-git-repo-check",

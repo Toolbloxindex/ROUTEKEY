@@ -1,4 +1,19 @@
-"""FastAPI server for DRIFTGEIST — Global GPS-free video/trajectory geolocation."""
+"""FastAPI server (v2) for DRIFTGEIST — Worldwide Clue-Guided GPS-Free Video Geolocation.
+
+Key v2 upgrades:
+  * Fail-closed privacy mode: when ``privacy_blur=True``, NEVER falls back to serving raw
+    unblurred uploads, validates blurred preview integrity, and deletes raw ``input.*``
+    immediately after VO extraction.
+  * Smart worldwide search without gigabyte downloads: ``/api/clues/search`` resolves any
+    city/coordinates (Tier 1 Overpass ~1-12 MB) or any of 554 Geofabrik countries/regions
+    (Tier 2 streaming Rust compile -> compact binary shard + auto-delete raw PBF), with
+    transparent MB estimates and LRU storage budget management (``/api/storage/prune``).
+  * Seamless Country/Multi-Region 3-Channel Hybrid Retrieval when active graph exceeds
+    city scale (> 28,000 edges) or when ``search_scope="all_installed"``.
+  * Strict inference mode contract (``live`` / ``fixed_lag`` / ``offline``), honest lock
+    states (``PINPOINT_LOCK``, ``ROAD_IDENTIFIED``, ``REGION_IDENTIFIED``,
+    ``MULTI_MODAL_SYMMETRY``, ``SEARCHING``, ``OUT_OF_MAP``), and symmetric evaluation.
+"""
 
 from __future__ import annotations
 
@@ -11,24 +26,39 @@ import platform
 import re
 import shutil
 import subprocess
+import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from driftgeist import __version__
-from driftgeist.matcher import evaluate_route_match_error, match_trajectory_to_osm
+from driftgeist.geofabrik_catalog import (
+    DEFAULT_SHARDS_DIR,
+    RUST_COMPILER_BIN,
+    compile_geofabrik_region,
+    get_catalog,
+    get_storage_summary,
+    list_compiled_shards,
+    prune_cache_lru,
+)
+from driftgeist.matcher import (
+    build_motion_steps,
+    evaluate_route_match_error,
+    match_trajectory_to_osm,
+)
 from driftgeist.osm_graph import (
     BUILTIN_CITIES,
     DEFAULT_CACHE_DIR,
     RoadGraph,
+    geocode_place,
     load_or_fetch_city_graph,
 )
 from driftgeist.video_vo import FOV_PRESETS, extract_video_motion
@@ -38,28 +68,25 @@ logger = logging.getLogger("driftgeist.server")
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 WEB_DIR = Path(__file__).resolve().parent / "web"
 MAPS_CACHE_DIR = DEFAULT_CACHE_DIR
+SHARDS_CACHE_DIR = DEFAULT_SHARDS_DIR
+INDEX_CACHE_DIR = PROJECT_ROOT / "cache" / "indices"
 JOBS_CACHE_DIR = PROJECT_ROOT / "cache" / "jobs"
+BENCHMARKS_MANIFEST = PROJECT_ROOT / "benchmarks" / "data" / "manifest.json"
+
+LARGE_GRAPH_EDGE_THRESHOLD = 28_000
 
 PRESET_CITIES: list[str] = [
     "Lisbon",
+    "Karlsruhe",
     "Tokyo",
     "London",
     "San Francisco",
     "Paris",
-    "Karlsruhe",
     "New York",
-    "São Paulo",
-    "Sydney",
     "Singapore",
+    "Zurich",
+    "Sydney",
 ]
-
-DEFAULT_FOV_PRESETS: dict[str, Any] = {
-    "auto": {"label": "Auto Detect", "hfov_deg": None},
-    "phone_wide": {"label": "Phone Wide (75°)", "hfov_deg": 75.0},
-    "dashcam": {"label": "Dashcam (105°)", "hfov_deg": 105.0},
-    "action_cam": {"label": "Action Cam (125°)", "hfov_deg": 125.0},
-    "narrow": {"label": "Standard / Narrow (60°)", "hfov_deg": 60.0},
-}
 
 JOB_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{4,64}$")
 ALLOWED_VIDEO_EXTS = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}
@@ -68,6 +95,7 @@ ALLOWED_VIDEO_EXTS = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}
 class _ServerState:
     def __init__(self) -> None:
         self.active_graph: RoadGraph | None = None
+        self.active_index: Any = None  # Cached HybridRegionIndex for large shards
         self.map_lock = asyncio.Lock()
         self.initial_city: str | None = os.environ.get("DRIFTGEIST_CITY") or None
         self.initial_radius_km: float = float(os.environ.get("DRIFTGEIST_RADIUS_KM", "3.0"))
@@ -77,78 +105,62 @@ state = _ServerState()
 
 
 def configure_startup(city: str | None = None, radius_km: float = 3.0) -> None:
-    """Optionally specify a city & radius to preload when FastAPI starts."""
     state.initial_city = city
     state.initial_radius_km = float(radius_km)
 
 
-def _import_video_vo() -> tuple[Any, Any]:
-    """Return the video visual odometry extractor and FOV presets."""
-    return extract_video_motion, FOV_PRESETS
+def _format_fov_label(key: str, hfov_deg: float | None) -> str:
+    if key.lower() == "auto":
+        return "Auto (82°)" if hfov_deg is None else f"Auto ({hfov_deg:.0f}°)"
+    base = key.replace("_", " ").replace("-", " ").title()
+    return f"{base} ({hfov_deg:.0f}°)" if hfov_deg is not None else base
 
 
 def _serialize_fov_presets() -> list[dict[str, Any]]:
-    _, raw_presets = _import_video_vo()
-    source = raw_presets if raw_presets else DEFAULT_FOV_PRESETS
-    out: list[dict[str, Any]] = []
-
-    if isinstance(source, dict):
-        for key, val in source.items():
-            k_str = str(key)
-            if isinstance(val, dict):
-                hfov = val.get("hfov_deg", val.get("fov_deg", val.get("fov")))
-                label = val.get("label") or _format_fov_label(k_str, hfov)
-                out.append({"id": k_str, "label": str(label), "hfov_deg": hfov})
-            elif isinstance(val, (int, float)):
-                out.append(
-                    {
-                        "id": k_str,
-                        "label": _format_fov_label(k_str, float(val)),
-                        "hfov_deg": float(val),
-                    }
-                )
-            elif val is None:
-                out.append({"id": k_str, "label": _format_fov_label(k_str, None), "hfov_deg": None})
-            else:
-                out.append({"id": k_str, "label": str(val), "hfov_deg": None})
-    elif isinstance(source, (list, tuple)):
-        for item in source:
-            if isinstance(item, dict) and "id" in item:
-                out.append(item)
-            else:
-                s = str(item)
-                out.append({"id": s, "label": _format_fov_label(s, None), "hfov_deg": None})
-
-    return out
+    return [
+        {"id": str(k), "label": _format_fov_label(str(k), float(v)), "hfov_deg": float(v)}
+        for k, v in FOV_PRESETS.items()
+    ]
 
 
-def _format_fov_label(key: str, hfov_deg: float | None) -> str:
-    if key.lower() == "auto":
-        return "Auto Detect" if hfov_deg is None else f"Auto ({hfov_deg:.0f}°)"
-    base = key.replace("_", " ").replace("-", " ").title()
-    if hfov_deg is not None:
-        return f"{base} ({hfov_deg:.0f}°)"
-    return base
-
-
-def _get_chip_info() -> dict[str, Any]:
-    chip = platform.processor() or platform.machine() or "Unknown CPU"
-    if platform.system() == "Darwin":
+def _get_system_info() -> dict[str, Any]:
+    chip = platform.processor() or platform.machine() or "x86_64 CPU"
+    if platform.system() == "Linux":
+        try:
+            with open("/proc/cpuinfo", "r", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    if line.lower().startswith("model name"):
+                        chip = line.split(":", 1)[1].strip()
+                        break
+        except OSError:
+            pass
+    elif platform.system() == "Darwin":
         try:
             proc = subprocess.run(
                 ["sysctl", "-n", "machdep.cpu.brand_string"],
-                capture_output=True,
-                text=True,
-                timeout=2.0,
-                check=False,
+                capture_output=True, text=True, timeout=2.0, check=False,
             )
-            brand = proc.stdout.strip()
-            if brand:
-                chip = brand
+            if proc.stdout.strip():
+                chip = proc.stdout.strip()
         except Exception:
             pass
+
+    gpu_name: str | None = None
+    cuda_ready = False
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            cuda_ready = True
+            gpu_name = torch.cuda.get_device_name(0)
+    except Exception:
+        pass
+
     return {
-        "chip": chip,
+        "chip": gpu_name or chip,
+        "cpu": chip,
+        "gpu": gpu_name,
+        "cuda_ready": cuda_ready,
         "arch": platform.machine(),
         "cores": os.cpu_count() or 1,
         "os": platform.system(),
@@ -156,7 +168,6 @@ def _get_chip_info() -> dict[str, Any]:
 
 
 def _scan_cached_maps(cache_dir: Path = MAPS_CACHE_DIR) -> list[dict[str, Any]]:
-    """Scan ``cache/maps/*.meta.json`` for cached city graphs without loading heavy NPZs."""
     if not cache_dir.exists():
         return []
     entries: list[tuple[float, dict[str, Any]]] = []
@@ -168,6 +179,7 @@ def _scan_cached_maps(cache_dir: Path = MAPS_CACHE_DIR) -> list[dict[str, Any]]:
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
             mtime = meta_path.stat().st_mtime
+            size_mb = round((npz_path.stat().st_size + meta_path.stat().st_size) / (1024.0 * 1024.0), 2)
             entries.append(
                 (
                     mtime,
@@ -179,6 +191,7 @@ def _scan_cached_maps(cache_dir: Path = MAPS_CACHE_DIR) -> list[dict[str, Any]]:
                         "bbox": [round(float(v), 6) for v in meta.get("bbox", [0, 0, 0, 0])],
                         "radius_km": round(float(meta.get("radius_km", 3.0)), 2),
                         "num_edges": len(meta.get("edge_names", [])),
+                        "size_mb": size_mb,
                     },
                 )
             )
@@ -189,30 +202,25 @@ def _scan_cached_maps(cache_dir: Path = MAPS_CACHE_DIR) -> list[dict[str, Any]]:
 
 
 def _load_startup_cached_map() -> RoadGraph | None:
-    """Auto-load Lisbon if cached, or the most recent cached map in ``cache/maps/``."""
     cached = _scan_cached_maps()
-    if not cached:
-        return None
-    # Prefer cached Lisbon by default
-    lisbon_entry = next((m for m in cached if "lisbon" in m["name"].lower()), None)
-    target = lisbon_entry or cached[0]
-    try:
-        graph = RoadGraph.load(target["cache_key"], cache_dir=MAPS_CACHE_DIR)
-        if graph is not None:
-            logger.info(
-                "Auto-loaded cached map: %s (%d edges, %.1f km)",
-                graph.name,
-                graph.num_edges,
-                graph.total_road_km,
-            )
-        return graph
-    except Exception as exc:
-        logger.warning("Failed to auto-load cached map %s: %s", target["cache_key"], exc)
-        return None
+    if cached:
+        target = next((m for m in cached if "karlsruhe" in m["name"].lower() or "lisbon" in m["name"].lower()), cached[0])
+        try:
+            graph = RoadGraph.load(target["cache_key"], cache_dir=MAPS_CACHE_DIR)
+            if graph is not None:
+                return graph
+        except Exception as exc:
+            logger.warning("Failed to auto-load cached map %s: %s", target["cache_key"], exc)
+    shards = list_compiled_shards(SHARDS_CACHE_DIR)
+    if shards:
+        try:
+            return RoadGraph.load_shard(shards[0]["path"])
+        except Exception as exc:
+            logger.warning("Failed to auto-load compiled shard %s: %s", shards[0]["shard_id"], exc)
+    return None
 
 
 async def _ensure_active_graph() -> RoadGraph:
-    """Return the active graph, lazily loading cached Lisbon (or fetching Lisbon 3.0 km)."""
     if state.active_graph is not None:
         return state.active_graph
     async with state.map_lock:
@@ -220,98 +228,200 @@ async def _ensure_active_graph() -> RoadGraph:
             return state.active_graph
         graph = await asyncio.to_thread(_load_startup_cached_map)
         if graph is None:
-            graph = await asyncio.to_thread(
-                load_or_fetch_city_graph,
-                "Lisbon",
-                3.0,
-                MAPS_CACHE_DIR,
-            )
+            graph = await asyncio.to_thread(load_or_fetch_city_graph, "Lisbon", 3.0, MAPS_CACHE_DIR)
         state.active_graph = graph
+        state.active_index = None
         return graph
 
 
+def _match_on_graph_smart(
+    graph: RoadGraph,
+    timestamps: np.ndarray,
+    speed_m_s: np.ndarray,
+    yaw_rate_rad_s: np.ndarray,
+    is_roundabout: np.ndarray | None = None,
+    is_tunnel: np.ndarray | None = None,
+    use_road_width_prior: bool = False,
+    inference_mode: str = "offline",
+    driving_side_hint: str | None = None,
+    top_k: int = 5,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Run a city beam directly or seed a joint beam from country-wide retrieval."""
+    if graph.num_edges <= LARGE_GRAPH_EDGE_THRESHOLD:
+        res = match_trajectory_to_osm(
+            graph=graph,
+            timestamps=timestamps,
+            speed_m_s=speed_m_s,
+            yaw_rate_rad_s=yaw_rate_rad_s,
+            is_roundabout=is_roundabout,
+            is_tunnel=is_tunnel,
+            use_road_width_prior=use_road_width_prior,
+            inference_mode=inference_mode,
+            top_k=top_k,
+            seed=seed,
+        )
+        res["retrieval_meta"] = {"used_3channel": False, "corridors_searched": 1, "graph_edges": graph.num_edges}
+        return res
+
+    # Country/region scale: retrieve without copying overlapping subgraphs.
+    from driftgeist.retrieval import HybridRegionIndex
+
+    t_ret0 = time.perf_counter()
+    if state.active_graph is graph and state.active_index is not None:
+        h_idx = state.active_index
+    else:
+        h_idx = HybridRegionIndex.build_or_load(graph, index_cache_dir=INDEX_CACHE_DIR)
+        if state.active_graph is graph:
+            state.active_index = h_idx
+
+    live = str(inference_mode).strip().lower() == "live"
+    motion = build_motion_steps(
+        timestamps=timestamps,
+        speed_m_s=speed_m_s,
+        yaw_rate_rad_s=yaw_rate_rad_s,
+        is_roundabout=is_roundabout,
+        is_tunnel=is_tunnel,
+        causal=live,
+    )
+    corridors = h_idx.retrieve_corridors(
+        graph=graph,
+        motion=motion,
+        max_corridors=10,
+        max_edges_per_corridor=16000,
+        screen=not live and not use_road_width_prior,
+        materialize=False,
+        driving_side_hint=driving_side_hint,
+    )
+    ret_ms = (time.perf_counter() - t_ret0) * 1000.0
+
+    if not corridors:
+        # Fallback: no corridors matched -> honest OUT_OF_MAP
+        return {
+            "lock_status": "OUT_OF_MAP",
+            "status_v2": "OUT_OF_MAP",
+            "inference_mode": inference_mode,
+            "top_confidence_pct": 0.0,
+            "margin_over_second_pct": 0.0,
+            "final_spread_m": 9999.0,
+            "coverage_pct": 0.0,
+            "calibration": {"p_25": 0.0, "p_100": 0.0, "p_1000": 0.0, "p_null": 1.0,
+                            "n_eff_modes": 0.0, "top1_p": 0.0},
+            "anonymity_cutoff_sec": None,
+            "anonymity_cutoff_step": None,
+            "anchor_step": 0,
+            "anchors_used": 0,
+            "anchor_candidates": 0,
+            "n_particles": 0,
+            "n_steps": len(motion["step_ds"]),
+            "pf_ms": round(ret_ms, 1),
+            "total_ms": round(ret_ms, 1),
+            "map_summary": graph.summary(),
+            "motion_summary": {
+                "total_dist_m": motion["total_dist_m"],
+                "duration_sec": motion["duration_sec"],
+                "detected_turns": motion["detected_turns"],
+                "ghost_points": motion["ghost_points"],
+            },
+            "candidates": [],
+            "snapshots": [],
+            "retrieval_meta": {"used_3channel": True, "retrieval_ms": round(ret_ms, 1), "corridors_searched": 0},
+        }
+
+    # Compare all corridors in one beam and one spatial posterior. With screened
+    # junctions the beam can follow the original graph across any tile boundary.
+    proposals = corridors[0].get("proposals")
+    tile_to_corridor = {}
+    for cor in corridors:
+        for tile in cor["tiles"]:
+            tile_to_corridor.setdefault(tile, cor)
+    search_graph = graph
+    if proposals is None:
+        # Without a reliable pivot (e.g. low-turn clips), run the unrestricted
+        # multi-anchor search on the union. Slice once and retain global IDs.
+        edge_ids = np.unique(np.concatenate([c["edge_ids"] for c in corridors]))
+        search_graph = graph.extract_subgraph_by_edges(edge_ids)
+
+    result = match_trajectory_to_osm(
+        graph=search_graph, timestamps=timestamps, speed_m_s=speed_m_s,
+        yaw_rate_rad_s=yaw_rate_rad_s, is_roundabout=is_roundabout, is_tunnel=is_tunnel,
+        beam_width=6000 if proposals else 10000, max_anchors=3 if proposals else 2,
+        use_road_width_prior=use_road_width_prior, inference_mode=inference_mode,
+        top_k=top_k, seed=seed, junction_proposals=proposals, region_num_edges=graph.num_edges,
+    )
+    for cand in result["candidates"]:
+        if proposals is None:
+            cand["edge_ids"] = edge_ids[cand["edge_ids"]].tolist()
+        matches = [tile_to_corridor[t] for t in graph.get_edge_tiles()[cand["edge_ids"]] if t in tile_to_corridor]
+        if matches:
+            cor = min(matches, key=lambda c: c["corridor_rank"])
+            cand["corridor_rank"] = cor["corridor_rank"]
+            cand["corridor_rrf"] = cor["rrf_score"]
+
+    result["map_summary"] = graph.summary()
+    result["pf_ms"] = result["total_ms"] = round((time.perf_counter() - t_ret0) * 1000.0, 1)
+    result["retrieval_meta"] = {
+        "used_3channel": True,
+        "retrieval_ms": round(ret_ms, 1),
+        "corridors_searched": len(corridors),
+        "junctions_verified": sum(len(p["in"]) for p in [proposals, *proposals.get("alternatives", [])])
+                              if proposals else 0,
+        "graph_edges": graph.num_edges,
+        "corridor_edges": [c["num_edges"] for c in corridors],
+        "halo_rings": [c["halo_rings"] for c in corridors],
+    }
+    return result
+
+
 def _ensure_h264_mp4(video_path: Path) -> Path:
-    """Ensure preview video is browser-playable H.264 MP4 when ffmpeg is available."""
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin or not video_path.exists():
         return video_path
-
-    # Check if already H.264 using ffprobe if available
     ffprobe_bin = shutil.which("ffprobe")
     if ffprobe_bin:
         try:
             probe = subprocess.run(
                 [
-                    ffprobe_bin,
-                    "-v",
-                    "error",
-                    "-select_streams",
-                    "v:0",
-                    "-show_entries",
-                    "stream=codec_name",
-                    "-of",
-                    "default=noprint_wrappers=1:nokey=1",
-                    str(video_path),
+                    ffprobe_bin, "-v", "error", "-select_streams", "v:0",
+                    "-show_entries", "stream=codec_name",
+                    "-of", "default=noprint_wrappers=1:nokey=1", str(video_path),
                 ],
-                capture_output=True,
-                text=True,
-                timeout=8.0,
-                check=False,
+                capture_output=True, text=True, timeout=8.0, check=False,
             )
             if probe.stdout.strip().lower() in ("h264", "avc1"):
                 return video_path
         except Exception:
             pass
-
     h264_path = video_path.with_name(f"{video_path.stem}_h264.mp4")
     try:
         proc = subprocess.run(
             [
-                ffmpeg_bin,
-                "-y",
-                "-i",
-                str(video_path),
-                "-c:v",
-                "libx264",
-                "-preset",
-                "ultrafast",
-                "-crf",
-                "23",
-                "-pix_fmt",
-                "yuv420p",
-                "-movflags",
-                "+faststart",
-                "-an",
-                str(h264_path),
+                ffmpeg_bin, "-y", "-i", str(video_path),
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
+                "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-an", str(h264_path),
             ],
-            capture_output=True,
-            text=True,
-            timeout=90.0,
-            check=False,
+            capture_output=True, text=True, timeout=90.0, check=False,
         )
         if proc.returncode == 0 and h264_path.exists() and h264_path.stat().st_size > 0:
             h264_path.replace(video_path)
     except Exception as exc:
         logger.warning("ffmpeg H.264 transcode skipped for %s: %s", video_path, exc)
-        if h264_path.exists():
-            h264_path.unlink(missing_ok=True)
+        h264_path.unlink(missing_ok=True)
     return video_path
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     JOBS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    INDEX_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     if state.initial_city:
         try:
             graph = await asyncio.to_thread(
-                load_or_fetch_city_graph,
-                state.initial_city,
-                state.initial_radius_km,
-                MAPS_CACHE_DIR,
+                load_or_fetch_city_graph, state.initial_city, state.initial_radius_km, MAPS_CACHE_DIR
             )
             state.active_graph = graph
         except Exception as exc:
-            logger.warning("Could not preload city '%s': %s; falling back to cache", state.initial_city, exc)
+            logger.warning("Could not preload '%s': %s; falling back to cache", state.initial_city, exc)
             state.active_graph = await asyncio.to_thread(_load_startup_cached_map)
     else:
         state.active_graph = await asyncio.to_thread(_load_startup_cached_map)
@@ -320,7 +430,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="DRIFTGEIST",
-    description="Global GPS-free video & trajectory geolocation via OpenStreetMap turn geometry",
+    description="Worldwide GPS-free video & trajectory geolocation via OpenStreetMap turn geometry",
     version=__version__,
     lifespan=lifespan,
 )
@@ -333,14 +443,10 @@ app.add_middleware(
 )
 
 
-# ---------------------------------------------------------------------------
-# Pydantic Request Models
-# ---------------------------------------------------------------------------
-
-
 class MapLoadRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=200)
-    radius_km: float = Field(default=3.0, ge=0.5, le=15.0)
+    radius_km: float = Field(default=3.0, ge=0.5, le=20.0)
+    mode: str = Field(default="city", description="'city' | 'region_shard' | 'cached'")
     force_refresh: bool = False
 
 
@@ -349,30 +455,91 @@ class StressTestRequest(BaseModel):
     yaw_noise_deg: float = Field(default=4.0, ge=0.0, le=20.0)
     min_turns: int = Field(default=4, ge=2, le=8)
     prefer_roundabout: bool = False
+    inference_mode: str = Field(default="offline")
     seed: int | None = None
 
 
-# ---------------------------------------------------------------------------
-# API Endpoints (strictly registered BEFORE mounting static files!)
-# ---------------------------------------------------------------------------
+class StoragePruneRequest(BaseModel):
+    max_total_mb: float = Field(default=1024.0, ge=50.0, le=8192.0)
 
 
 @app.get("/api/status")
 async def api_status() -> dict[str, Any]:
-    chip_info = _get_chip_info()
-    extract_fn, _ = _import_video_vo()
+    sys_info = _get_system_info()
+    storage = get_storage_summary(MAPS_CACHE_DIR, SHARDS_CACHE_DIR, JOBS_CACHE_DIR)
     return {
         "version": __version__,
-        "chip": chip_info["chip"],
-        "system": chip_info,
+        "chip": sys_info["chip"],
+        "system": sys_info,
         "map_summary": state.active_graph.summary() if state.active_graph is not None else None,
         "cached_maps": _scan_cached_maps(),
+        "compiled_shards": storage["shards"],
+        "storage": {k: v for k, v in storage.items() if k != "shards"},
         "preset_cities": PRESET_CITIES,
-        "builtin_cities": sorted(
-            {display for (_, _, display) in BUILTIN_CITIES.values()}
-        ),
+        "builtin_cities": sorted({display for (_, _, display) in BUILTIN_CITIES.values()}),
         "fov_presets": _serialize_fov_presets(),
-        "video_vo_ready": extract_fn is not None,
+        "inference_modes": ["offline", "live", "fixed_lag"],
+        "speed_estimators": ["ground_plane", "fused", "depth"],
+        "video_vo_ready": True,
+        "depth_gpu_ready": bool(sys_info["cuda_ready"]),
+        "rust_compiler_ready": RUST_COMPILER_BIN.exists(),
+    }
+
+
+@app.get("/api/clues/search")
+async def api_clues_search(
+    q: str = Query(default="", max_length=200),
+    driving_side: str = Query(default="auto", max_length=16),
+    radius_km: float = Query(default=4.0, ge=0.5, le=20.0),
+) -> dict[str, Any]:
+    """Resolve user geographic clues BEFORE downloading anything, showing exact MB footprint!"""
+    catalog = get_catalog()
+    ds = driving_side.strip().upper() if driving_side.strip().upper() in ("LHT", "RHT") else None
+    installed = {s["shard_id"]: s for s in list_compiled_shards(SHARDS_CACHE_DIR)}
+
+    matches = catalog.search(q, driving_side=ds, limit=8)
+    region_options: list[dict[str, Any]] = []
+    for idx, rec in enumerate(matches):
+        rid = rec["id"]
+        inst = installed.get(re.sub(r"[^a-zA-Z0-9_-]+", "_", rid))
+        pbf_mb = None
+        if inst is None and idx < 3:
+            pbf_mb = await asyncio.to_thread(catalog.probe_pbf_size_mb, rid, 4.0)
+        region_options.append(
+            {
+                "id": rid,
+                "name": rec["name"],
+                "parent": rec["parent"],
+                "driving_side": rec["driving_side"],
+                "installed": inst is not None,
+                "installed_size_mb": inst["size_mb"] if inst else None,
+                "est_download_mb": pbf_mb,
+                "est_compiled_mb": round(pbf_mb * 1.65, 1) if pbf_mb else None,
+            }
+        )
+
+    city_option: dict[str, Any] | None = None
+    if q.strip():
+        try:
+            lat, lon, display = await asyncio.to_thread(geocode_place, q.strip(), 6.0)
+            est_mb = round(max(0.6, 0.35 * (radius_km ** 1.6)), 1)
+            city_option = {
+                "query": q.strip(),
+                "display_name": display,
+                "lat": round(lat, 5),
+                "lon": round(lon, 5),
+                "radius_km": round(radius_km, 1),
+                "est_download_mb": est_mb,
+            }
+        except Exception:
+            city_option = None
+
+    return {
+        "query": q,
+        "driving_side": ds or "AUTO",
+        "city_option": city_option,
+        "region_options": region_options,
+        "rust_compiler_ready": RUST_COMPILER_BIN.exists(),
     }
 
 
@@ -382,38 +549,66 @@ async def api_map_load(req: MapLoadRequest) -> dict[str, Any]:
     if not query:
         raise HTTPException(status_code=400, detail="Map query cannot be empty.")
 
+    mode = req.mode.strip().lower()
     async with state.map_lock:
         try:
-            # Allow instant loading by direct cache_key if passed
-            if query.startswith("osm_") and not req.force_refresh:
-                loaded = await asyncio.to_thread(RoadGraph.load, query, MAPS_CACHE_DIR)
-                if loaded is not None:
-                    state.active_graph = loaded
-                    summary = loaded.summary()
-                    return {
-                        **summary,
-                        "map_summary": summary,
-                        "cached_maps": _scan_cached_maps(),
-                    }
+            graph: RoadGraph | None = None
+            if mode == "region_shard" or query.startswith("shard_"):
+                rid = query[len("shard_"):] if query.startswith("shard_") else query
+                shard_dir = SHARDS_CACHE_DIR / rid
+                if (shard_dir / "manifest.json").exists() and not req.force_refresh:
+                    graph = await asyncio.to_thread(RoadGraph.load_shard, shard_dir)
+                else:
+                    out_dir = await asyncio.to_thread(
+                        compile_geofabrik_region, rid, SHARDS_CACHE_DIR, None, bool(req.force_refresh)
+                    )
+                    graph = await asyncio.to_thread(RoadGraph.load_shard, out_dir)
+            elif query.startswith("osm_") and not req.force_refresh:
+                graph = await asyncio.to_thread(RoadGraph.load, query, MAPS_CACHE_DIR)
+                if graph is None:
+                    raise ValueError(f"Cached map '{query}' not found.")
+            else:
+                graph = await asyncio.to_thread(
+                    load_or_fetch_city_graph, query, float(req.radius_km), MAPS_CACHE_DIR, bool(req.force_refresh)
+                )
 
-            graph = await asyncio.to_thread(
-                load_or_fetch_city_graph,
-                query,
-                float(req.radius_km),
-                MAPS_CACHE_DIR,
-                bool(req.force_refresh),
-            )
             state.active_graph = graph
+            state.active_index = None
+            # Keep cache lean automatically (< 2 GB budget)
+            keep_set = {graph.cache_key, graph.cache_key.replace("shard_", "")}
+            await asyncio.to_thread(
+                prune_cache_lru, MAPS_CACHE_DIR, SHARDS_CACHE_DIR, JOBS_CACHE_DIR, 2048.0, keep_set
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:
-            logger.exception("Map load failed for query=%r", query)
+            logger.exception("Map load failed for query=%r mode=%r", query, mode)
             raise HTTPException(status_code=502, detail=f"Failed to load OSM map: {exc}") from exc
 
     summary = graph.summary()
+    storage = get_storage_summary(MAPS_CACHE_DIR, SHARDS_CACHE_DIR, JOBS_CACHE_DIR)
     return {
         **summary,
         "map_summary": summary,
+        "cached_maps": _scan_cached_maps(),
+        "compiled_shards": storage["shards"],
+        "storage": {k: v for k, v in storage.items() if k != "shards"},
+    }
+
+
+@app.post("/api/storage/prune")
+async def api_storage_prune(req: StoragePruneRequest) -> dict[str, Any]:
+    keep = set()
+    if state.active_graph is not None:
+        keep.add(state.active_graph.cache_key)
+        keep.add(state.active_graph.cache_key.replace("shard_", ""))
+    res = await asyncio.to_thread(
+        prune_cache_lru, MAPS_CACHE_DIR, SHARDS_CACHE_DIR, JOBS_CACHE_DIR, float(req.max_total_mb), keep
+    )
+    return {
+        "removed": res["removed"],
+        "storage": {k: v for k, v in res["storage"].items() if k != "shards"},
+        "compiled_shards": res["storage"]["shards"],
         "cached_maps": _scan_cached_maps(),
     }
 
@@ -436,7 +631,6 @@ def _run_stress_test_sync(graph: RoadGraph, req: StressTestRequest) -> dict[str,
     clean_speed = np.asarray(route["speed_m_s"], dtype=np.float64)
     clean_yaw = np.asarray(route["yaw_rate_rad_s"], dtype=np.float64)
 
-    # Realistic monocular drift: persistent scale bias + mild velocity jitter + gyro/VO yaw noise
     speed_jitter = rng.normal(0.0, 0.35, size=len(clean_speed))
     noisy_speed = np.where(
         clean_speed > 0.25,
@@ -446,13 +640,15 @@ def _run_stress_test_sync(graph: RoadGraph, req: StressTestRequest) -> dict[str,
     yaw_sigma_rad = math.radians(float(req.yaw_noise_deg))
     noisy_yaw = clean_yaw + rng.normal(0.0, yaw_sigma_rad, size=len(clean_yaw))
 
-    match_result = match_trajectory_to_osm(
+    match_result = _match_on_graph_smart(
         graph=graph,
         timestamps=route["timestamps"],
         speed_m_s=noisy_speed,
         yaw_rate_rad_s=noisy_yaw,
         is_roundabout=route["is_roundabout"],
         is_tunnel=route["is_tunnel"],
+        use_road_width_prior=False,
+        inference_mode=req.inference_mode,
         top_k=5,
         seed=actual_seed,
     )
@@ -466,16 +662,15 @@ def _run_stress_test_sync(graph: RoadGraph, req: StressTestRequest) -> dict[str,
         err = evaluate_route_match_error(graph, gt_x, gt_y, cand)
         cand["endpoint_error_m"] = err["endpoint_error_m"]
         cand["mean_route_error_m"] = err["mean_route_error_m"]
-        if matched_rank is None and (
-            err["endpoint_error_m"] <= 95.0 or err["mean_route_error_m"] <= 45.0
-        ):
+        cand["directed_overlap_pct"] = err["directed_overlap_pct"]
+        cand["strict_pass"] = err["strict_pass"]
+        if matched_rank is None and err["strict_pass"]:
             matched_rank = int(cand["rank"])
 
     top1_err = candidates[0]["endpoint_error_m"] if candidates else None
     top1_mean_err = candidates[0]["mean_route_error_m"] if candidates else None
-    best_top3_err = (
-        min(c["endpoint_error_m"] for c in candidates[:3]) if candidates else None
-    )
+    top1_overlap = candidates[0]["directed_overlap_pct"] if candidates else 0.0
+    best_top3_err = min(c["endpoint_error_m"] for c in candidates[:3]) if candidates else None
 
     return {
         **match_result,
@@ -493,6 +688,8 @@ def _run_stress_test_sync(graph: RoadGraph, req: StressTestRequest) -> dict[str,
         "eval": {
             "top1_error_m": top1_err,
             "top1_mean_route_error_m": top1_mean_err,
+            "top1_overlap_pct": top1_overlap,
+            "top1_strict_pass": bool(candidates[0]["strict_pass"]) if candidates else False,
             "best_top3_error_m": best_top3_err,
             "matched_rank": matched_rank,
         },
@@ -519,47 +716,70 @@ def _run_locate_video_sync(
     blur_ksize: int,
     fov_preset: str,
     max_duration_sec: float,
+    inference_mode: str,
+    speed_estimator: str,
+    driving_side_clue: str,
     job_dir: Path,
+    delete_raw_after: bool = True,
 ) -> tuple[dict[str, Any], Path]:
-    extract_video_motion, _ = _import_video_vo()
-    if extract_video_motion is None:
-        raise RuntimeError(
-            "Video visual odometry module (driftgeist.video_vo) is not available yet."
-        )
-
-    # Ensure blur kernel size is odd and >= 3
-    ksize = max(3, int(blur_ksize))
-    if ksize % 2 == 0:
+    ksize = max(25, int(blur_ksize)) if privacy_blur else 0
+    if ksize > 0 and ksize % 2 == 0:
         ksize += 1
 
-    vo = extract_video_motion(
-        video_path=str(input_path),
-        fov_preset=fov_preset,
-        privacy_blur=privacy_blur,
-        blur_ksize=ksize,
-        target_fps=8.0,
-        max_duration_sec=float(np.clip(max_duration_sec, 10.0, 240.0)),
-        output_preview_path=str(preview_path) if preview_path is not None else None,
-    )
+    try:
+        vo = extract_video_motion(
+            video_path=str(input_path),
+            fov_preset=fov_preset,
+            privacy_blur=privacy_blur,
+            blur_ksize=ksize or 35,
+            target_fps=8.0,
+            max_duration_sec=float(np.clip(max_duration_sec, 10.0, 300.0)),
+            output_preview_path=str(preview_path) if preview_path is not None else None,
+            inference_mode=inference_mode,
+            speed_estimator=speed_estimator,
+            return_extended=True,
+        )
 
-    # Determine the best browser-playable video file for this job
-    served_path = input_path
-    if preview_path is not None and preview_path.exists() and preview_path.stat().st_size > 0:
-        served_path = _ensure_h264_mp4(preview_path)
-    elif input_path.suffix.lower() != ".mp4":
-        # Fallback: transcode non-mp4 upload if VO didn't write a preview
-        fallback_preview = job_dir / "preview.mp4"
-        shutil.copyfile(input_path, fallback_preview)
-        served_path = _ensure_h264_mp4(fallback_preview)
+        # ---- BUG #5 FIX: STRICT FAIL-CLOSED PRIVACY MODE ----
+        if privacy_blur:
+            if (
+                preview_path is None
+                or not preview_path.exists()
+                or preview_path.stat().st_size < 256
+            ):
+                raise RuntimeError(
+                    "Fail-closed privacy guard: blurred preview generation failed. "
+                    "Refusing to fall back to raw unblurred video."
+                )
+            served_path = _ensure_h264_mp4(preview_path)
+            if not served_path.exists() or served_path.stat().st_size < 256:
+                raise RuntimeError("Fail-closed privacy guard: blurred H.264 preview invalid.")
+        else:
+            if preview_path is not None and preview_path.exists() and preview_path.stat().st_size > 0:
+                served_path = _ensure_h264_mp4(preview_path)
+            else:
+                served_path = job_dir / "preview.mp4"
+                shutil.copyfile(input_path, served_path)
+                served_path = _ensure_h264_mp4(served_path)
+    finally:
+        # Auto-delete raw upload immediately so unblurred source video NEVER persists on disk!
+        if delete_raw_after and input_path.exists():
+            input_path.unlink(missing_ok=True)
 
-    match_result = match_trajectory_to_osm(
+    ds_clue = driving_side_clue.strip().upper()
+    if ds_clue not in ("RHT", "LHT"):
+        ds_clue = vo.get("vo_v2", {}).get("driving_side_hint") or ""
+
+    match_result = _match_on_graph_smart(
         graph=graph,
         timestamps=vo["timestamps"],
         speed_m_s=vo["speed_m_s"],
         yaw_rate_rad_s=vo["yaw_rate_rad_s"],
         is_roundabout=vo.get("is_roundabout"),
         is_tunnel=vo.get("is_tunnel"),
-        use_road_width_prior=True,
+        use_road_width_prior=False,
+        inference_mode=inference_mode,
+        driving_side_hint=ds_clue or None,
         top_k=5,
         seed=42,
     )
@@ -569,7 +789,11 @@ def _run_locate_video_sync(
             **match_result,
             "mode": "video",
             "vo_meta": vo.get("meta", {}),
+            "vo_v2": vo.get("vo_v2", {}),
+            "entropy": vo.get("entropy", {}),
+            "maneuvers": vo.get("maneuvers", []),
             "privacy_blur": bool(privacy_blur),
+            "raw_deleted": bool(delete_raw_after),
             "blur_ksize": ksize if privacy_blur else 0,
             "fov_preset": fov_preset,
         },
@@ -580,10 +804,13 @@ def _run_locate_video_sync(
 @app.post("/api/locate-video")
 async def api_locate_video(
     video: UploadFile = File(...),
-    privacy_blur: bool = Form(False),
+    privacy_blur: bool = Form(True),
     blur_ksize: int = Form(35),
     fov_preset: str = Form("auto"),
-    max_duration_sec: float = Form(90.0),
+    max_duration_sec: float = Form(180.0),
+    inference_mode: str = Form("offline"),
+    speed_estimator: str = Form("ground_plane"),
+    driving_side_clue: str = Form("auto"),
 ) -> dict[str, Any]:
     graph = await _ensure_active_graph()
 
@@ -608,10 +835,10 @@ async def api_locate_video(
         await video.close()
 
     if not input_path.exists() or input_path.stat().st_size == 0:
+        input_path.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail="Uploaded video file is empty.")
 
-    needs_preview = bool(privacy_blur) or ext != ".mp4"
-    preview_path = (job_dir / "preview.mp4") if needs_preview else None
+    preview_path = job_dir / "preview.mp4"
 
     try:
         payload, served_path = await asyncio.to_thread(
@@ -623,14 +850,21 @@ async def api_locate_video(
             int(blur_ksize),
             str(fov_preset),
             float(max_duration_sec),
+            str(inference_mode),
+            str(speed_estimator),
+            str(driving_side_clue),
             job_dir,
+            True,
         )
     except ValueError as exc:
+        shutil.rmtree(job_dir, ignore_errors=True)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
     except Exception as exc:
         logger.exception("Video geolocation failed for job=%s", job_id)
+        shutil.rmtree(job_dir, ignore_errors=True)
         raise HTTPException(status_code=500, detail=f"Video geolocation failed: {exc}") from exc
 
     job_meta = {
@@ -647,6 +881,19 @@ async def api_locate_video(
     return payload
 
 
+@app.get("/api/benchmarks/samples")
+async def api_benchmark_samples() -> dict[str, Any]:
+    """List real-world GT driving clips available locally for one-click accuracy demos."""
+    if not BENCHMARKS_MANIFEST.exists():
+        return {"samples": []}
+    try:
+        data = json.loads(BENCHMARKS_MANIFEST.read_text(encoding="utf-8"))
+        samples = data.get("clips") or data.get("samples") or []
+        return {"samples": samples}
+    except Exception:
+        return {"samples": []}
+
+
 @app.get("/api/video/{job_id}")
 async def api_video(job_id: str) -> FileResponse:
     if not JOB_ID_RE.match(job_id):
@@ -656,13 +903,19 @@ async def api_video(job_id: str) -> FileResponse:
         raise HTTPException(status_code=404, detail="Video job not found.")
 
     target: Path | None = None
+    privacy_blur = True  # Fail-closed default if metadata missing!
     job_meta_path = job_dir / "job.json"
     if job_meta_path.exists():
         try:
             meta = json.loads(job_meta_path.read_text(encoding="utf-8"))
+            privacy_blur = bool(meta.get("privacy_blur", True))
             cand = job_dir / str(meta.get("served_file", ""))
             if cand.is_file() and cand.resolve().parent == job_dir.resolve():
+                if privacy_blur and cand.name.startswith("input"):
+                    raise HTTPException(status_code=500, detail="Fail-closed privacy violation blocked.")
                 target = cand
+        except HTTPException:
+            raise
         except Exception:
             target = None
 
@@ -670,13 +923,13 @@ async def api_video(job_id: str) -> FileResponse:
         preview = job_dir / "preview.mp4"
         if preview.is_file():
             target = preview
-        else:
+        elif not privacy_blur:
             inputs = sorted(job_dir.glob("input.*"))
             if inputs:
                 target = inputs[0]
 
     if target is None or not target.is_file():
-        raise HTTPException(status_code=404, detail="Video asset not found.")
+        raise HTTPException(status_code=404, detail="Blurred preview asset not available (fail-closed).")
 
     ext = target.suffix.lower()
     media_type = {
@@ -685,13 +938,8 @@ async def api_video(job_id: str) -> FileResponse:
         ".webm": "video/webm",
         ".mov": "video/quicktime",
     }.get(ext, "application/octet-stream")
-
     return FileResponse(path=str(target), media_type=media_type, filename=target.name)
 
-
-# ---------------------------------------------------------------------------
-# Static Frontend Mount (MUST stay after all /api/* routes!)
-# ---------------------------------------------------------------------------
 
 if WEB_DIR.exists():
     app.mount("/", StaticFiles(directory=str(WEB_DIR), html=True), name="web")

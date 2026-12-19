@@ -322,45 +322,47 @@ def run_real_video_oracle_benchmark(
                 flush=True,
             )
 
-        # Also test FULL REGIONAL SHARD (Karlsruhe-Regbez ~250k+ edges!) on Karlsruhe drives!
+        # Also test FULL REGIONAL SHARD (Karlsruhe-Regbez 477k edges!) on Karlsruhe drives (CLEAN + BLUR35)!
         if karlsruhe_shard is not None and "karlsruhe" in str(clip.get("region", "")).lower():
             gt_xs, gt_ys = latlon_to_enu(gt_lat, gt_lon, karlsruhe_shard.origin_lat, karlsruhe_shard.origin_lon)
-            res_reg = _match_on_graph_smart(
-                karlsruhe_shard,
-                vo_blur["timestamps"],
-                vo_blur["speed_m_s"],
-                vo_blur["yaw_rate_rad_s"],
-                use_road_width_prior=False,
-                inference_mode="offline",
-                top_k=5,
-                seed=42,
-            )
-            cands_r = res_reg.get("candidates") or []
-            ev_r = evaluate_route_match_error(karlsruhe_shard, gt_xs, gt_ys, cands_r[0]) if cands_r else None
-            best_rank_r = None
-            for c in cands_r:
-                evc = evaluate_route_match_error(karlsruhe_shard, gt_xs, gt_ys, c)
-                if best_rank_r is None and (evc["strict_pass"] or (evc["endpoint_error_m"] <= 45.0 and evc["directed_overlap_pct"] >= 80.0)):
-                    best_rank_r = int(c["rank"])
-            drive_entry["regional_shard_blur35"] = {
-                "shard": karlsruhe_shard.name,
-                "shard_edges": karlsruhe_shard.num_edges,
-                "status_v2": res_reg["status_v2"],
-                "best_rank": best_rank_r,
-                "top1_end_err_m": ev_r["endpoint_error_m"] if ev_r else None,
-                "top1_sym_err_m": ev_r["symmetric_route_error_m"] if ev_r else None,
-                "top1_overlap_pct": ev_r["directed_overlap_pct"] if ev_r else 0.0,
-                "retrieval_meta": res_reg.get("retrieval_meta"),
-                "pf_ms": res_reg.get("pf_ms"),
-            }
-            print(
-                f"  REGIONAL SHARD BLUR35 ({karlsruhe_shard.num_edges} edges) | "
-                f"status={res_reg['status_v2']} rank={best_rank_r} "
-                f"end={drive_entry['regional_shard_blur35']['top1_end_err_m']}m "
-                f"ov={drive_entry['regional_shard_blur35']['top1_overlap_pct']}% "
-                f"({res_reg.get('pf_ms')}ms)",
-                flush=True,
-            )
+            for r_label, vo_r in (("regional_shard_clean", vo_clean), ("regional_shard_blur35", vo_blur)):
+                res_reg = _match_on_graph_smart(
+                    karlsruhe_shard,
+                    vo_r["timestamps"],
+                    vo_r["speed_m_s"],
+                    vo_r["yaw_rate_rad_s"],
+                    use_road_width_prior=False,
+                    inference_mode="offline",
+                    top_k=5,
+                    seed=42,
+                )
+                cands_r = res_reg.get("candidates") or []
+                ev_r = evaluate_route_match_error(karlsruhe_shard, gt_xs, gt_ys, cands_r[0]) if cands_r else None
+                best_rank_r = None
+                for c in cands_r:
+                    evc = evaluate_route_match_error(karlsruhe_shard, gt_xs, gt_ys, c)
+                    if best_rank_r is None and (evc["strict_pass"] or (evc["endpoint_error_m"] <= 45.0 and evc["directed_overlap_pct"] >= 80.0)):
+                        best_rank_r = int(c["rank"])
+                drive_entry[r_label] = {
+                    "shard": karlsruhe_shard.name,
+                    "shard_edges": karlsruhe_shard.num_edges,
+                    "status_v2": res_reg["status_v2"],
+                    "best_rank": best_rank_r,
+                    "top1_end_err_m": ev_r["endpoint_error_m"] if ev_r else None,
+                    "top1_sym_err_m": ev_r["symmetric_route_error_m"] if ev_r else None,
+                    "top1_overlap_pct": ev_r["directed_overlap_pct"] if ev_r else 0.0,
+                    "retrieval_meta": res_reg.get("retrieval_meta"),
+                    "pf_ms": res_reg.get("pf_ms"),
+                }
+                print(
+                    f"  {r_label.upper():22s} ({karlsruhe_shard.num_edges} edges) | "
+                    f"status={res_reg['status_v2']:18s} rank={str(best_rank_r):4s} "
+                    f"end={drive_entry[r_label]['top1_end_err_m']}m "
+                    f"sym={drive_entry[r_label]['top1_sym_err_m']}m "
+                    f"ov={drive_entry[r_label]['top1_overlap_pct']}% "
+                    f"({res_reg.get('pf_ms')}ms)",
+                    flush=True,
+                )
 
         # Negative Out-of-Map test: run this drive against Luxembourg shard (wrong country!) -> MUST NOT PINPOINT_LOCK!
         if lux_shard is not None and "luxembourg" not in str(clip.get("region", "")).lower():
