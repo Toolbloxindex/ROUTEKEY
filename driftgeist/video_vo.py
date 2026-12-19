@@ -1,9 +1,25 @@
-"""Zero-CU monocular video motion extractor for DRIFTGEIST.
+"""Monocular Video Visual Odometry (v2) for DRIFTGEIST.
 
-Extracts continuous vehicle motion ``(timestamps, speed_m_s, yaw_rate_rad_s)``
-plus semantic road-structure cues (``is_roundabout``, ``is_tunnel``, ``is_stopped``)
-from raw or heavily privacy-blurred dashcam / smartphone video using dense DIS
-optical flow and Huber-IRLS pinhole motion decomposition.
+Physics-first, blur-invariant motion extraction from raw or heavily privacy-blurred
+dashcam / smartphone video with strict LIVE causality and fail-closed privacy guarantees.
+
+Key v2 upgrades over Phase 0:
+  1. Rotation-first exact 3-DoF reprojection: estimates full 3-DoF rotation (Huber-IRLS +
+     RANSAC Essential Matrix with pitch/roll projection), then removes EXACT projective
+     rotational flow BEFORE computing translation — fixing unpropagated Essential-Matrix
+     rotation and pitch/roll-to-yaw leakage.
+  2. Quadratic Ground-Plane Homography speed estimator (eliminating the 2.08x horizontal
+     roadside wall-width swing!): flat-ground optical flow satisfies
+     ``v_tr / fy = (v_z * dt / h_cam) * (y_n - y_h) * (y_n - y_foe)``.
+     Solved with Tukey-biweight IRLS over road pixels, with dynamic-object rejection and
+     optional GPU metric-depth fusion (``speed_estimator="ground_plane" | "depth" | "fused"``).
+  3. Zero clip-wide 10.5 m/s median overwrite and strict inference mode separation:
+     ``inference_mode="live"`` is 100% strictly causal (bit-for-bit prefix invariant!);
+     ``"fixed_lag"`` uses a short causal window; ``"offline"`` applies zero-phase smoothing.
+  4. Resolution-normalized privacy blur (``sigma = 0.012 * W``, preserving 35x35 @ 480px)
+     and Python 3.12-safe ``_PreviewWriter`` so blurred previews never silently fail.
+  5. Compound maneuver curvature integrals ``(A_net = int kappa ds, A_abs = int |kappa| ds)``
+     detecting chicanes, S-bends, hairpins, and roundabouts probabilistically.
 
 Sign & Coordinate Convention (ENU / right-handed image coordinates):
   * Image coordinates: ``x`` increases right, ``y`` increases down.
@@ -11,9 +27,6 @@ Sign & Coordinate Convention (ENU / right-handed image coordinates):
     -> ``yaw_rate_rad_s > 0``.
   * Turning RIGHT (CW in ENU): static background pixels sweep LEFT (``u < 0``)
     -> ``yaw_rate_rad_s < 0``.
-  * Moving FORWARD: radial outward expansion from focus of expansion near frame
-    center (``u`` negative on left, positive on right; ``v > 0`` on lower road)
-    -> ``speed_m_s >= 0``.
 """
 
 from __future__ import annotations
@@ -39,7 +52,8 @@ FOV_PRESETS: dict[str, float] = {
 
 ANALYSIS_WIDTH = 480
 FLOW_STRIDE = 8
-IRLS_ITERS = 3
+IRLS_ITERS = 4
+NOMINAL_CAM_HEIGHT_M = 1.35
 
 
 def _resolve_hfov_deg(fov_preset: str, hfov_deg: float | None) -> float:
@@ -51,10 +65,14 @@ def _resolve_hfov_deg(fov_preset: str, hfov_deg: float | None) -> float:
 
 
 def _resolve_blur_ksize(privacy_blur: bool, blur_ksize: int, width: int, height: int) -> int:
-    """Return odd Gaussian kernel size >= 25 when privacy_blur is enabled, else 0."""
+    """Return odd Gaussian kernel size >= 25 scaled to resolution when privacy_blur is enabled."""
     if not privacy_blur:
         return 0
-    k = max(25, int(blur_ksize))
+    # Canonical 35x35 at 480px width (sigma ~= 0.012*W); scale proportionally if width differs
+    k_base = max(25, int(blur_ksize))
+    if width != ANALYSIS_WIDTH:
+        k_base = max(25, int(round(k_base * (width / float(ANALYSIS_WIDTH)))))
+    k = k_base
     if k % 2 == 0:
         k += 1
     max_dim = max(3, min(width, height) - 1)
@@ -76,7 +94,6 @@ def _compute_analysis_size(orig_w: int, orig_h: int) -> tuple[int, int]:
     else:
         w = int(orig_w)
         h = int(orig_h)
-    # Ensure even dimensions >= 2 for yuv420p H.264 compatibility
     w = max(2, w - (w % 2))
     h = max(2, h - (h % 2))
     return w, h
@@ -128,7 +145,6 @@ class _PreviewWriter:
             except OSError:
                 self._proc = None
 
-        # Graceful fallback if ffmpeg is unavailable
         fourcc = cv2.VideoWriter_fourcc(*"mp4v")
         writer = cv2.VideoWriter(str(self.output_path), fourcc, self.fps, (self.width, self.height))
         if writer.isOpened():
@@ -142,7 +158,7 @@ class _PreviewWriter:
         if self._proc is not None and self._proc.stdin is not None:
             try:
                 self._proc.stdin.write(np.ascontiguousarray(frame_bgr).tobytes())
-            except BrokenPipeError:
+            except (BrokenPipeError, OSError):
                 self._failed = True
         elif self._cv_writer is not None:
             self._cv_writer.write(frame_bgr)
@@ -150,14 +166,24 @@ class _PreviewWriter:
     def close(self) -> str | None:
         if self._proc is not None:
             try:
+                # Python 3.12+ safe: close stdin and drain stderr + wait(), NEVER call communicate() on closed stdin!
                 if self._proc.stdin is not None:
-                    self._proc.stdin.close()
-                _, _ = self._proc.communicate(timeout=30.0)
-                if self._proc.returncode != 0:
+                    try:
+                        self._proc.stdin.close()
+                    except Exception:
+                        pass
+                if self._proc.stderr is not None:
+                    try:
+                        self._proc.stderr.read()
+                    except Exception:
+                        pass
+                rc = self._proc.wait(timeout=45.0)
+                if rc != 0:
                     self._failed = True
             except Exception:
                 try:
                     self._proc.kill()
+                    self._proc.wait(timeout=5.0)
                 except Exception:
                     pass
                 self._failed = True
@@ -213,16 +239,17 @@ def _decode_sampled_frames(
     privacy_blur: bool,
     blur_ksize: int,
     output_preview_path: Path | None,
-) -> tuple[list[np.ndarray], np.ndarray, np.ndarray, int, int, int, str | None]:
+    keep_bgr: bool = False,
+) -> tuple[list[np.ndarray], list[np.ndarray] | None, np.ndarray, np.ndarray, int, int, int, str | None]:
     """Decode, downscale, optionally privacy-blur, and sample video frames.
 
-    Returns:
-        (gray_frames, timestamps, upper_luma, width, height, eff_blur_ksize, preview_path_str)
+    Privacy invariant: Gaussian blur is applied immediately upon frame retrieval BEFORE
+    preview encoding, grayscale conversion, optical flow, or any depth/neural inference.
     """
     target_fps = max(1.0, float(target_fps))
     max_duration_sec = max(1.0, float(max_duration_sec))
 
-    def _try_decode(src: Path) -> tuple[list[np.ndarray], np.ndarray, np.ndarray, int, int, int, str | None] | None:
+    def _try_decode(src: Path):
         cap = cv2.VideoCapture(str(src))
         if not cap.isOpened():
             cap.release()
@@ -237,6 +264,7 @@ def _decode_sampled_frames(
         eff_out_fps = min(target_fps, src_fps)
 
         gray_frames: list[np.ndarray] = []
+        bgr_frames: list[np.ndarray] | None = [] if keep_bgr else None
         timestamps: list[float] = []
         upper_luma: list[float] = []
 
@@ -257,7 +285,6 @@ def _decode_sampled_frames(
                 if not cap.grab():
                     break
 
-                # Estimate frame timestamp cleanly, preferring valid monotonic POS_MSEC
                 t_nom = frame_idx / src_fps
                 pos_ms = float(cap.get(cv2.CAP_PROP_POS_MSEC))
                 if math.isfinite(pos_ms) and pos_ms >= 0.0:
@@ -310,12 +337,14 @@ def _decode_sampled_frames(
                     if preview_writer is not None:
                         preview_writer.write(frame)
 
+                    if bgr_frames is not None:
+                        bgr_frames.append(frame.copy())
+
                     if frame.ndim == 3:
                         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
                     else:
                         gray = frame
 
-                    # Enforce strictly increasing timestamps starting at 0.0
                     if timestamps and t_curr <= timestamps[-1] + 1e-5:
                         t_curr = timestamps[-1] + (1.0 / src_fps)
 
@@ -341,13 +370,12 @@ def _decode_sampled_frames(
         ts_arr = np.asarray(timestamps, dtype=np.float64)
         ts_arr = ts_arr - ts_arr[0]
         luma_arr = np.asarray(upper_luma, dtype=np.float64)
-        return gray_frames, ts_arr, luma_arr, width, height, eff_ksize, preview_written_path
+        return gray_frames, bgr_frames, ts_arr, luma_arr, width, height, eff_ksize, preview_written_path
 
     decoded = _try_decode(video_path)
     if decoded is not None:
         return decoded
 
-    # Fallback: transcode exotic codec via ffmpeg into a clean temporary MP4
     with tempfile.TemporaryDirectory(prefix="driftgeist_vo_") as tmp_dir:
         fallback_mp4 = _transcode_fallback_to_mp4(
             video_path=video_path,
@@ -397,47 +425,462 @@ def _solve_horizontal_huber_irls(
     return dtheta, exp_rate
 
 
-def _solve_vertical_road_huber_irls(
-    v_road: np.ndarray,
+def _exact_rotational_flow(
+    xn: np.ndarray,
+    yn: np.ndarray,
+    R_mat: np.ndarray,
+    fx: float,
+    fy: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute exact projective rotational pixel displacement ``(u_rot, v_rot)`` for rotation ``R_mat``.
+
+    If ``X2 = R_mat @ X1`` (OpenCV recoverPose convention mapping frame 1 -> frame 2),
+    normalized ray ``[xn, yn, 1]^T`` maps to ``[r0/r2, r1/r2]``.
+    """
+    r0 = R_mat[0, 0] * xn + R_mat[0, 1] * yn + R_mat[0, 2]
+    r1 = R_mat[1, 0] * xn + R_mat[1, 1] * yn + R_mat[1, 2]
+    r2 = np.maximum(R_mat[2, 0] * xn + R_mat[2, 1] * yn + R_mat[2, 2], 0.15)
+    u_rot = fx * (r0 / r2 - xn)
+    v_rot = fy * (r1 / r2 - yn)
+    return u_rot, v_rot
+
+
+def _yaw_only_R(dtheta: float, dpitch: float = 0.0, droll: float = 0.0) -> np.ndarray:
+    """Build 3x3 frame1->frame2 rotation matrix matching DRIFTGEIST sign (+dtheta = LEFT -> u > 0)."""
+    # Turning left (+dtheta) rotates world points RIGHT (+x) in camera frame => R_y(+dtheta)
+    cy, sy = math.cos(dtheta), math.sin(dtheta)
+    cp, sp = math.cos(dpitch), math.sin(dpitch)
+    cr, sr = math.cos(droll), math.sin(droll)
+    Ry = np.array([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]], dtype=np.float64)
+    Rx = np.array([[1.0, 0.0, 0.0], [0.0, cp, -sp], [0.0, sp, cp]], dtype=np.float64)
+    Rz = np.array([[cr, -sr, 0.0], [sr, cr, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    return Rz @ Rx @ Ry
+
+
+def _solve_quadratic_ground_plane_tukey(
+    v_tr_road: np.ndarray,
+    u_tr_road: np.ndarray,
     xn_road: np.ndarray,
     yn_road: np.ndarray,
-    dtheta: float,
+    grad_road: np.ndarray,
+    fx: float,
     fy: float,
+    y_horizon: float = 0.0,
+    y_hood_max: float = 0.85,
+    x_foe: float = 0.0,
+    h_cam: float = NOMINAL_CAM_HEIGHT_M,
     n_iters: int = IRLS_ITERS,
-) -> float:
-    """Solve ``(v - fy*xn*yn*dtheta) / fy = exp_y * yn`` on road strip via Huber IRLS."""
-    v_corr = v_road - (fy * xn_road * yn_road * dtheta)
-    by = v_corr / fy
-    w = np.ones_like(by)
-    exp_y = 0.0
+) -> tuple[float, float, float]:
+    """Self-calibrating Texture-Weighted Quadratic Ground-Plane Homography via Tukey IRLS.
+
+    Physics on flat road plane ``Y = h_cam`` (camera moving forward by ``ds = v_z * dt``):
+        ``Z_ground = h_cam / max(y_n - y_h, eps)``
+        ``u_tr / fx = (ds / h_cam) * (x_n - x_foe) * (y_n - y_h)``
+        ``v_tr / fy = (ds / h_cam) * (y_n - y_h)^2``
+
+    Automatically excludes static car hood/dashboard rows (``y_n > y_hood_max``) and
+    downweights zero-texture uniform gray asphalt (via ``grad_road``) so blank asphalt
+    never outvotes real moving lane markings & road texture.
+    Returns ``(ds_meters, residual_sigma, inlier_fraction)``.
+    """
+    dy_h = yn_road - y_horizon
+    valid = (dy_h > 0.045) & (yn_road <= y_hood_max)
+    if int(np.sum(valid)) < 12:
+        valid = dy_h > 0.035
+    if int(np.sum(valid)) < 12:
+        return 0.0, 1.0, 0.0
+
+    dy = dy_h[valid]
+    dx = xn_road[valid] - x_foe
+    v_sub = v_tr_road[valid]
+    u_sub = u_tr_road[valid]
+    g_sub = grad_road[valid]
+
+    # Filter out flat zero-texture asphalt (bottom 30% gradient) when texture varies
+    g_med = float(np.median(g_sub))
+    if g_med > 0.5:
+        g_cut = float(np.percentile(g_sub, 30))
+        tex_keep = g_sub >= max(g_cut, 0.25)
+        if int(np.sum(tex_keep)) >= 12:
+            dy = dy[tex_keep]
+            dx = dx[tex_keep]
+            v_sub = v_sub[tex_keep]
+            u_sub = u_sub[tex_keep]
+            g_sub = g_sub[tex_keep]
+
+    # Reject residual static ego/hood pixels (v_tr ~ 0) when road clearly has downward flow
+    v_p80 = float(np.percentile(v_sub, 80))
+    if v_p80 > 0.8:
+        non_static = v_sub > max(0.15, 0.12 * v_p80)
+        if int(np.sum(non_static)) >= 10:
+            dy = dy[non_static]
+            dx = dx[non_static]
+            v_sub = v_sub[non_static]
+            u_sub = u_sub[non_static]
+            g_sub = g_sub[non_static]
+
+    w_tex = (g_sub + 0.5 * max(g_med, 1.0)) / (g_sub + 1.5 * max(g_med, 1.0))
+    # Exact finite-displacement ground-plane homography (1/y1 - 1/y2 = ds/h => by = s * dy * (dy + by)):
+    # Eliminates the 1/(1 - s*dy) finite-step bias at highway speeds and large dt!
+    by = v_sub / fy
+    ay = dy * (dy + np.maximum(by, 0.0))
+
+    center_lane = np.abs(dx) < 0.42
+    if int(np.sum(center_lane)) >= 12:
+        bx = u_sub[center_lane] / fx
+        ax = dy[center_lane] * (dx[center_lane] + bx)
+        a_all = np.concatenate([ay, 0.40 * ax])
+        b_all = np.concatenate([by, 0.40 * bx])
+        w_base = np.concatenate([w_tex, 0.65 * w_tex[center_lane]])
+    else:
+        a_all = ay
+        b_all = by
+        w_base = w_tex
+
+    w = w_base.copy()
+    slope = 0.0
+    sigma = 0.01
 
     for it in range(n_iters + 1):
-        wy = w * yn_road
-        denom = float(np.dot(wy, yn_road)) + 1e-9
-        exp_y = float(np.dot(wy, by)) / denom
-
+        wa = w * a_all
+        denom = float(np.dot(wa, a_all)) + 1e-10
+        slope = float(np.dot(wa, b_all)) / denom
+        res = b_all - slope * a_all
+        abs_res = np.abs(res)
+        sigma = max(1.4826 * float(np.median(abs_res)), 0.0025)
         if it < n_iters:
-            abs_res = np.abs(by - exp_y * yn_road)
-            sigma = max(1.4826 * float(np.median(abs_res)), 0.004)
-            delta = 1.345 * sigma
-            w = np.where(abs_res <= delta, 1.0, delta / np.maximum(abs_res, 1e-12))
+            c = 4.685 * sigma
+            u_norm = abs_res / max(c, 1e-9)
+            w_rob = np.where(u_norm < 1.0, (1.0 - u_norm * u_norm) ** 2, 0.0)
+            w = w_base * w_rob
+            if float(np.sum(w > 0.05)) < 8:
+                delta = 1.345 * sigma
+                w = w_base * np.where(abs_res <= delta, 1.0, delta / np.maximum(abs_res, 1e-12))
 
-    return exp_y
+    inlier_frac = float(np.mean(w > 0.08))
+    ds_m = max(0.0, slope * h_cam)
+    return ds_m, sigma, inlier_frac
 
 
-def _pairs_to_frames(pair_vals: np.ndarray, dt: np.ndarray) -> np.ndarray:
-    """Map N-1 interval rates to N frame timestamps while preserving trapezoidal integral."""
+def _estimate_horizon_and_hood_from_flow(
+    v_tr_band: np.ndarray,
+    yn_band: np.ndarray,
+    n_bins: int = 16,
+) -> tuple[float | None, float | None]:
+    """Causally detect camera horizon ``y_h`` (zero-crossing of vertical expansion) and
+    car hood/dashboard cutoff ``y_hood`` (sudden drop to ~0 below peak road flow!).
+    """
+    y_min = float(np.min(yn_band))
+    y_max = float(np.max(yn_band))
+    if y_max - y_min < 0.12:
+        return None, None
+
+    edges = np.linspace(y_min, y_max, n_bins + 1)
+    centers = 0.5 * (edges[:-1] + edges[1:])
+    row_v = np.zeros(n_bins, dtype=np.float64)
+    row_cnt = np.zeros(n_bins, dtype=np.int32)
+    bin_idx = np.clip(np.searchsorted(edges, yn_band, side="right") - 1, 0, n_bins - 1)
+    for b in range(n_bins):
+        mask = bin_idx == b
+        cnt = int(np.sum(mask))
+        row_cnt[b] = cnt
+        if cnt >= 4:
+            # 60th percentile resists small static occlusions while tracking true road/building expansion
+            row_v[b] = float(np.percentile(v_tr_band[mask], 60))
+
+    peak_b = int(np.argmax(row_v))
+    v_peak = float(row_v[peak_b])
+    if v_peak < 0.45:
+        return None, None
+
+    # 1. Find horizon using exact ground-plane physics:
+    # On flat road below y_h, v_tr(y) = K * (y - y_h)^2 => sqrt(v_tr) = m * y + c with y_h = -c / m!
+    # This is unbiased on open sky/viaducts (where sky flow is 0) AND walled streets alike.
+    y_h_sqrt: float | None = None
+    v_thresh = max(0.25, 0.06 * v_peak)
+    ramp_bins: list[int] = []
+    for b in range(peak_b, -1, -1):
+        if row_cnt[b] >= 4 and row_v[b] >= v_thresh:
+            ramp_bins.append(b)
+        else:
+            break
+    if len(ramp_bins) >= 3:
+        ramp_idx = np.array(ramp_bins[::-1], dtype=np.int32)
+        yr = centers[ramp_idx]
+        sr = np.sqrt(np.maximum(row_v[ramp_idx], 0.0))
+        ym = float(np.mean(yr))
+        sm = float(np.mean(sr))
+        dy_r = yr - ym
+        ds_r = sr - sm
+        denom_r = float(np.dot(dy_r, dy_r))
+        if denom_r > 1e-6:
+            m_fit = float(np.dot(dy_r, ds_r)) / denom_r
+            c_fit = sm - m_fit * ym
+            if m_fit > 0.2:
+                pred = m_fit * yr + c_fit
+                ss_res = float(np.sum((sr - pred) ** 2))
+                ss_tot = float(np.sum(ds_r ** 2)) + 1e-9
+                r2 = 1.0 - ss_res / ss_tot
+                if r2 >= 0.80:
+                    y_cand = -c_fit / m_fit
+                    # Must sit above the first strong road bin and within plausible range
+                    if float(y_min) - 0.15 <= y_cand < float(yr[0]):
+                        y_h_sqrt = float(y_cand)
+
+    # Also check direct upward-to-downward sign crossing (buildings/trees expanding upward above horizon)
+    y_h_cross: float | None = None
+    for b in range(peak_b, 0, -1):
+        if row_v[b] > 0.12 and row_v[b - 1] < -0.08:
+            dv = row_v[b] - row_v[b - 1]
+            alpha = (0.0 - row_v[b - 1]) / max(dv, 1e-6)
+            y_h_cross = float(centers[b - 1] + np.clip(alpha, 0.0, 1.0) * (centers[b] - centers[b - 1]))
+            break
+
+    if y_h_sqrt is not None and y_h_cross is not None:
+        y_h_out = 0.65 * y_h_sqrt + 0.35 * y_h_cross
+    elif y_h_sqrt is not None:
+        y_h_out = y_h_sqrt
+    else:
+        y_h_out = y_h_cross
+
+    # 2. Find static car hood / dashboard = first row BELOW peak_b where v collapses < 42% of v_peak!
+    y_hood_out: float | None = None
+    for b in range(peak_b + 1, n_bins):
+        if row_cnt[b] >= 4 and row_v[b] < 0.42 * v_peak:
+            y_hood_out = float(edges[b]) - 0.02
+            break
+    if y_hood_out is None:
+        y_hood_out = float(y_max)
+
+    return y_h_out, y_hood_out
+
+
+def _solve_depth_weighted_tukey(
+    u_tr: np.ndarray,
+    v_tr: np.ndarray,
+    xn: np.ndarray,
+    yn: np.ndarray,
+    depth_m: np.ndarray,
+    fx: float,
+    fy: float,
+    x_foe: float = 0.0,
+    y_foe: float = 0.0,
+    n_iters: int = IRLS_ITERS,
+) -> tuple[float, float, float]:
+    """Static-scene metric-depth Tukey-IRLS translation estimator.
+
+    For static pixel ``p`` at metric depth ``Z(p)``:
+        ``u_tr / fx = (ds / Z(p)) * (x_n - x_foe)``
+        ``v_tr / fy = (ds / Z(p)) * (y_n - y_foe)``
+    """
+    valid = np.isfinite(depth_m) & (depth_m >= 2.2) & (depth_m <= 75.0)
+    if int(np.sum(valid)) < 20:
+        return 0.0, 1.0, 0.0
+
+    inv_z = 1.0 / depth_m[valid]
+    ax = (xn[valid] - x_foe) * inv_z
+    ay = (yn[valid] - y_foe) * inv_z
+    bx = u_tr[valid] / fx
+    by = v_tr[valid] / fy
+
+    # Filter points with negligible radial leverage (near FOE)
+    lev = np.hypot(ax, ay)
+    good = lev > 0.008
+    if int(np.sum(good)) < 16:
+        return 0.0, 1.0, 0.0
+
+    a_all = np.concatenate([ax[good], ay[good]])
+    b_all = np.concatenate([bx[good], by[good]])
+    w = np.ones_like(b_all)
+    ds = 0.0
+    sigma = 0.01
+
+    for it in range(n_iters + 1):
+        wa = w * a_all
+        denom = float(np.dot(wa, a_all)) + 1e-10
+        ds = float(np.dot(wa, b_all)) / denom
+        abs_res = np.abs(b_all - ds * a_all)
+        sigma = max(1.4826 * float(np.median(abs_res)), 0.003)
+        if it < n_iters:
+            c = 4.685 * sigma
+            u_norm = abs_res / max(c, 1e-9)
+            w = np.where(u_norm < 1.0, (1.0 - u_norm * u_norm) ** 2, 0.0)
+            if float(np.sum(w > 0.05)) < 12:
+                delta = 1.345 * sigma
+                w = np.where(abs_res <= delta, 1.0, delta / np.maximum(abs_res, 1e-12))
+
+    return max(0.0, ds), sigma, float(np.mean(w > 0.1))
+
+
+class _RaftFlowModel:
+    """Lazy-loaded GPU RAFT-Small optical flow (3.8 MB, ~170 pairs/s FP16 on RTX 3070).
+
+    Tracks large 100+ px/frame displacements on fast highways and heavy 35x35 privacy blur
+    without the smooth-asphalt aperture collapse of classical CPU DIS flow.
+    """
+
+    _instance: "_RaftFlowModel | None" = None
+
+    def __init__(self) -> None:
+        self.available = False
+        self.device = "cpu"
+        self.model = None
+        try:
+            import torch
+            from torchvision.models.optical_flow import Raft_Small_Weights, raft_small
+
+            if torch.cuda.is_available():
+                self.device = "cuda"
+                self.model = raft_small(weights=Raft_Small_Weights.DEFAULT).to(self.device).eval()
+                self.available = True
+        except Exception:
+            self.available = False
+
+    @classmethod
+    def get(cls) -> "_RaftFlowModel":
+        if cls._instance is None:
+            cls._instance = cls()
+        return cls._instance
+
+    def compute_flows_batch(
+        self,
+        bgr_frames: list[np.ndarray],
+        crop_y0: int,
+        crop_y1: int,
+        batch_size: int = 16,
+        num_flow_updates: int = 6,
+    ) -> list[np.ndarray]:
+        """Compute dense (H_crop, W, 2) float32 optical flow for consecutive frame pairs."""
+        import torch
+        import torch.nn.functional as F
+
+        if not self.available or self.model is None or len(bgr_frames) < 2:
+            return []
+
+        n_pairs = len(bgr_frames) - 1
+        h_crop = crop_y1 - crop_y0
+        w = bgr_frames[0].shape[1]
+        # RAFT requires H, W >= 128 and divisible by 8 (for 4-level correlation pyramid!)
+        h_target = max(128, ((h_crop + 7) // 8) * 8)
+        w_target = max(128, ((w + 7) // 8) * 8)
+        pad_h = h_target - h_crop
+        pad_w = w_target - w
+
+        flows: list[np.ndarray] = []
+        with torch.no_grad():
+            for start in range(0, n_pairs, batch_size):
+                end = min(n_pairs, start + batch_size)
+                # Convert BGR [0,255] -> RGB [-1, 1] CHW tensor
+                img1_np = np.stack(
+                    [bgr_frames[k][crop_y0:crop_y1, :, ::-1] for k in range(start, end)],
+                    axis=0,
+                )
+                img2_np = np.stack(
+                    [bgr_frames[k + 1][crop_y0:crop_y1, :, ::-1] for k in range(start, end)],
+                    axis=0,
+                )
+                t1 = torch.from_numpy(np.ascontiguousarray(img1_np)).to(self.device, non_blocking=True)
+                t2 = torch.from_numpy(np.ascontiguousarray(img2_np)).to(self.device, non_blocking=True)
+                t1 = t1.permute(0, 3, 1, 2).float() * (2.0 / 255.0) - 1.0
+                t2 = t2.permute(0, 3, 1, 2).float() * (2.0 / 255.0) - 1.0
+                if pad_h > 0 or pad_w > 0:
+                    t1 = F.pad(t1, (0, pad_w, 0, pad_h), mode="replicate")
+                    t2 = F.pad(t2, (0, pad_w, 0, pad_h), mode="replicate")
+                with torch.amp.autocast("cuda"):
+                    pred = self.model(t1, t2, num_flow_updates=num_flow_updates)[-1]
+                pred = pred[:, :, :h_crop, :w].permute(0, 2, 3, 1).float().cpu().numpy()
+                for arr in pred:
+                    flows.append(arr)
+        return flows
+
+
+class _MetricDepthModel:
+    """Lazy-loaded GPU metric depth estimator (Depth Anything V2 Metric Outdoor) for shootout & fusion."""
+
+    _instance: "_MetricDepthModel | None" = None
+
+    def __init__(self, model_id: str = "depth-anything/Depth-Anything-V2-Metric-Outdoor-Small-hf") -> None:
+        self.model_id = model_id
+        self.available = False
+        self.device = "cpu"
+        self.processor = None
+        self.model = None
+        try:
+            import torch
+            from transformers import AutoImageProcessor, AutoModelForDepthEstimation
+
+            self.device = "cuda" if torch.cuda.is_available() else "cpu"
+            self.processor = AutoImageProcessor.from_pretrained(model_id)
+            self.model = AutoModelForDepthEstimation.from_pretrained(model_id).to(self.device).eval()
+            if self.device == "cuda":
+                self.model = self.model.half()
+            self.available = True
+        except Exception:
+            self.available = False
+
+    @classmethod
+    def get(cls) -> "_MetricDepthModel":
+        if cls._instance is None:
+            cls._instance = cls()
+        return cls._instance
+
+    def predict_batch(self, bgr_frames: list[np.ndarray], out_w: int, out_h: int, batch_size: int = 16) -> list[np.ndarray]:
+        import torch
+        from PIL import Image
+
+        if not self.available or self.model is None or self.processor is None:
+            return []
+        depths: list[np.ndarray] = []
+        with torch.no_grad():
+            for i in range(0, len(bgr_frames), batch_size):
+                chunk = bgr_frames[i : i + batch_size]
+                pil_imgs = [Image.fromarray(cv2.cvtColor(f, cv2.COLOR_BGR2RGB)) for f in chunk]
+                inputs = self.processor(images=pil_imgs, return_tensors="pt").to(self.device)
+                if self.device == "cuda":
+                    inputs = {k: v.half() if v.is_floating_point() else v for k, v in inputs.items()}
+                out = self.model(**inputs).predicted_depth
+                out_resized = torch.nn.functional.interpolate(
+                    out.unsqueeze(1).float(),
+                    size=(out_h, out_w),
+                    mode="bilinear",
+                    align_corners=False,
+                ).squeeze(1)
+                for arr in out_resized.cpu().numpy():
+                    depths.append(arr.astype(np.float32))
+        return depths
+
+
+def _pairs_to_frames(pair_vals: np.ndarray, dt: np.ndarray, causal: bool = False) -> np.ndarray:
+    """Map N-1 interval rates to N frame timestamps.
+
+    In ``causal=True`` (LIVE mode), frame ``i`` ONLY uses pair ``i-1`` (ending at timestamp ``i``),
+    guaranteeing strict bit-for-bit prefix invariance!
+    """
     n_pairs = len(pair_vals)
     n_frames = n_pairs + 1
     out = np.empty(n_frames, dtype=np.float64)
+    if causal:
+        out[0] = 0.0
+        out[1:] = pair_vals
+        return out
     out[0] = pair_vals[0]
     out[-1] = pair_vals[-1]
     if n_frames > 2:
-        # Exact time-centered average so trapezoidal integration matches sum(pair * dt)
         w_prev = dt[:-1]
         w_next = dt[1:]
         denom = np.maximum(w_prev + w_next, 1e-9)
         out[1:-1] = (pair_vals[:-1] * w_prev + pair_vals[1:] * w_next) / denom
+    return out
+
+
+def _causal_ema(arr: np.ndarray, tau_sec: float, dt: np.ndarray) -> np.ndarray:
+    """Strictly causal 1st-order exponential smoother (prefix-invariant)."""
+    n = len(arr)
+    out = np.empty(n, dtype=np.float64)
+    out[0] = arr[0]
+    for i in range(1, n):
+        alpha = 1.0 - math.exp(-float(dt[i - 1]) / max(tau_sec, 1e-3))
+        out[i] = out[i - 1] + alpha * (arr[i] - out[i - 1])
     return out
 
 
@@ -466,6 +909,7 @@ def _detect_stopped(
     raw_yaw_frame: np.ndarray,
     flow_p40_frame: np.ndarray,
     sample_fps: float,
+    causal: bool = False,
 ) -> np.ndarray:
     """Detect stationary vehicle intervals where both translation and yaw vanish."""
     n = len(raw_speed_frame)
@@ -474,10 +918,21 @@ def _detect_stopped(
         & (np.abs(raw_yaw_frame) < 0.045)
         & (flow_p40_frame < 0.025)
     )
+    min_run = max(2, int(round(0.35 * sample_fps)))
+    if causal:
+        is_stopped = np.zeros(n, dtype=np.uint8)
+        run = 0
+        for i in range(n):
+            if cand[i]:
+                run += 1
+            else:
+                run = 0
+            if run >= min_run:
+                is_stopped[i] = 1
+        return is_stopped
+
     max_gap = max(1, int(round(0.20 * sample_fps)))
     cand = _bridge_short_gaps(cand, max_gap)
-
-    min_run = max(2, int(round(0.35 * sample_fps)))
     is_stopped = np.zeros(n, dtype=np.uint8)
     i = 0
     while i < n:
@@ -497,6 +952,7 @@ def _detect_tunnel(
     timestamps: np.ndarray,
     upper_luma: np.ndarray,
     sample_fps: float,
+    causal: bool = False,
 ) -> tuple[np.ndarray, bool]:
     """Detect tunnels where upper-half luminance collapses >55% below baseline for >=2.5 s."""
     n = len(timestamps)
@@ -504,7 +960,25 @@ def _detect_tunnel(
     if n < 3:
         return is_tunnel, False
 
-    # Edge-preserving 3-tap median removes single-frame glare / overhead lamp spikes
+    if causal:
+        # Running causal 85th percentile baseline (strictly past-only!)
+        dark_start = -1.0
+        hist: list[float] = []
+        for i in range(n):
+            val = float(upper_luma[i])
+            hist.append(val)
+            if len(hist) < 3:
+                continue
+            base = float(np.percentile(hist[-min(len(hist), int(30 * sample_fps)):], 85))
+            if base >= 30.0 and val < 0.45 * base:
+                if dark_start < 0.0:
+                    dark_start = float(timestamps[i])
+                if float(timestamps[i]) - dark_start >= 2.5:
+                    is_tunnel[i] = 1
+            else:
+                dark_start = -1.0
+        return is_tunnel, bool(np.any(is_tunnel > 0))
+
     luma_filt = median_filter(upper_luma, size=3, mode="nearest") if n >= 5 else upper_luma.copy()
     baseline = float(np.percentile(luma_filt, 85))
     if baseline < 30.0:
@@ -537,6 +1011,7 @@ def _detect_roundabout(
     yaw_rate_rad_s: np.ndarray,
     is_stopped: np.ndarray,
     sample_fps: float,
+    causal: bool = False,
 ) -> tuple[np.ndarray, bool, str | None]:
     """Detect sustained continuous same-sign turning >105 deg with steady curvature."""
     n = len(timestamps)
@@ -544,21 +1019,49 @@ def _detect_roundabout(
     if n < 6:
         return is_roundabout, False, None
 
-    sigma_seg = max(0.8, 0.35 * sample_fps)
-    yaw_seg = gaussian_filter1d(yaw_rate_rad_s, sigma=sigma_seg, mode="nearest")
+    dt = np.clip(np.diff(timestamps), 1e-4, 2.0)
+    if causal:
+        yaw_seg = _causal_ema(yaw_rate_rad_s, tau_sec=0.35, dt=dt)
+    else:
+        sigma_seg = max(0.8, 0.35 * sample_fps)
+        yaw_seg = gaussian_filter1d(yaw_rate_rad_s, sigma=sigma_seg, mode="nearest")
     yaw_seg = np.where(is_stopped == 1, 0.0, yaw_seg)
 
     min_angle_rad = math.radians(105.0)
     min_dur_sec = 1.8
-    yaw_thresh = 0.09  # rad/s (~5.2 deg/s)
-    max_gap = max(1, int(round(0.35 * sample_fps)))
-
+    yaw_thresh = 0.09
     best_abs_angle = 0.0
     best_spin: str | None = None
 
+    if causal:
+        # Strictly causal running accumulation of same-sign sustained turn
+        acc_angle = 0.0
+        acc_dur = 0.0
+        cur_sign = 0.0
+        for i in range(1, n):
+            w_i = float(yaw_seg[i])
+            if is_stopped[i] == 1 or abs(w_i) < yaw_thresh * 0.6:
+                acc_angle = 0.0
+                acc_dur = 0.0
+                cur_sign = 0.0
+                continue
+            s_i = 1.0 if w_i > 0 else -1.0
+            if s_i != cur_sign:
+                acc_angle = 0.0
+                acc_dur = 0.0
+                cur_sign = s_i
+            acc_angle += float(yaw_rate_rad_s[i]) * float(dt[i - 1])
+            acc_dur += float(dt[i - 1])
+            if acc_dur >= min_dur_sec and abs(acc_angle) > min_angle_rad:
+                is_roundabout[i] = 1
+                if abs(acc_angle) > best_abs_angle:
+                    best_abs_angle = abs(acc_angle)
+                    best_spin = "CCW" if acc_angle > 0 else "CW"
+        return is_roundabout, bool(np.any(is_roundabout > 0)), best_spin
+
+    max_gap = max(1, int(round(0.35 * sample_fps)))
     for sign in (1.0, -1.0):
         active = (yaw_seg * sign) >= yaw_thresh
-        # Bridge brief dips only if turning did not reverse sign
         bridged = _bridge_short_gaps(active, max_gap)
         bridged = bridged & ((yaw_seg * sign) >= -0.02) & (is_stopped == 0)
 
@@ -574,16 +1077,13 @@ def _detect_roundabout(
                         dt_seg = np.diff(timestamps[i:j])
                         w_seg = yaw_rate_rad_s[i:j]
                         net_angle = float(np.sum(0.5 * (w_seg[:-1] + w_seg[1:]) * dt_seg))
-
                         if (net_angle * sign) > min_angle_rad:
-                            # Evaluate steadiness on interior core (excluding ramp-in/out)
                             seg_len = j - i
                             trim = int(0.15 * seg_len) if seg_len >= 8 else 0
                             c0, c1 = i + trim, j - trim
                             w_core = np.abs(yaw_rate_rad_s[c0:c1])
                             mean_w = float(np.mean(w_core))
                             cv_w = float(np.std(w_core) / max(mean_w, 1e-6))
-
                             steady = (mean_w >= 0.12) and (cv_w <= 0.75)
                             spd_core = speed_m_s[c0:c1]
                             if steady and float(np.median(spd_core)) >= 1.5:
@@ -591,7 +1091,6 @@ def _detect_roundabout(
                                 mean_k = float(np.mean(kappa))
                                 cv_k = float(np.std(kappa) / max(mean_k, 1e-6))
                                 steady = (0.006 <= mean_k <= 0.30) and (cv_k <= 0.85)
-
                             if steady:
                                 is_roundabout[i:j] = 1
                                 if abs(net_angle) > best_abs_angle:
@@ -605,6 +1104,134 @@ def _detect_roundabout(
     return is_roundabout, detected, best_spin
 
 
+def extract_compound_maneuvers(
+    timestamps: np.ndarray,
+    speed_m_s: np.ndarray,
+    yaw_rate_rad_s: np.ndarray,
+    is_stopped: np.ndarray,
+) -> list[dict[str, Any]]:
+    """Extract compound curvature maneuvers ``(A_net, A_abs)`` including straight-through roundabouts/chicanes.
+
+    Detects:
+      * ``TURN``: clean single-sign turn (``|A_net| >= 25 deg``, ``A_abs / |A_net| < 1.35``)
+      * ``HAIRPIN``: sharp U-bend (``|A_net| >= 125 deg``)
+      * ``ROUNDABOUT_OR_CHICANE``: sustained bend with sign reversals (e.g. ``-35/+70/-35 deg``
+        gives ``A_net ~= 0`` but ``A_abs >= 95 deg``!) or steady ``> 105 deg`` loop.
+      * ``S_BEND``: opposing double bend (``A_abs >= 55 deg`` and ``A_abs > 1.5 * |A_net|``).
+    """
+    n = len(timestamps)
+    if n < 5:
+        return []
+    dt = np.clip(np.diff(timestamps), 1e-4, 2.0)
+    dh = 0.5 * (yaw_rate_rad_s[:-1] + yaw_rate_rad_s[1:]) * dt
+    ds = np.where((is_stopped[:-1] == 0) & (is_stopped[1:] == 0), 0.5 * (speed_m_s[:-1] + speed_m_s[1:]) * dt, 0.0)
+    active_w = np.abs(yaw_rate_rad_s) >= 0.075
+
+    maneuvers: list[dict[str, Any]] = []
+    i = 0
+    while i < n:
+        if active_w[i] and is_stopped[i] == 0:
+            j = i
+            gap = 0
+            while j < n:
+                if active_w[j] and is_stopped[j] == 0:
+                    gap = 0
+                    j += 1
+                else:
+                    gap += 1
+                    if gap > 6:  # ~0.75s max pause inside a chicane / roundabout deflection
+                        j -= gap - 1
+                        break
+                    j += 1
+            if j - i >= 3:
+                seg_dh = dh[i : min(j, n - 1)]
+                seg_ds = ds[i : min(j, n - 1)]
+                a_net = float(np.sum(seg_dh))
+                a_abs = float(np.sum(np.abs(seg_dh)))
+                dist_m = float(np.sum(seg_ds))
+                dur_s = float(timestamps[min(j, n - 1)] - timestamps[i])
+                a_net_deg = math.degrees(a_net)
+                a_abs_deg = math.degrees(a_abs)
+
+                if a_abs_deg >= 24.0:
+                    # Classify probabilistically
+                    if abs(a_net_deg) >= 125.0 and a_abs_deg < 1.35 * abs(a_net_deg):
+                        kind = "HAIRPIN"
+                    elif a_abs_deg >= 95.0 and a_abs_deg >= 1.55 * max(abs(a_net_deg), 10.0):
+                        kind = "CHICANE_ROUNDABOUT"
+                    elif a_abs_deg >= 55.0 and a_abs_deg >= 1.45 * max(abs(a_net_deg), 10.0):
+                        kind = "S_BEND"
+                    elif abs(a_net_deg) >= 105.0 and dur_s >= 1.8:
+                        kind = "ROUNDABOUT_LOOP"
+                    else:
+                        kind = "TURN"
+                    maneuvers.append(
+                        {
+                            "kind": kind,
+                            "t_start": round(float(timestamps[i]), 2),
+                            "t_end": round(float(timestamps[min(j, n - 1)]), 2),
+                            "t_mid": round(0.5 * float(timestamps[i] + timestamps[min(j, n - 1)]), 2),
+                            "a_net_deg": round(a_net_deg, 1),
+                            "a_abs_deg": round(a_abs_deg, 1),
+                            "dist_m": round(dist_m, 1),
+                            "direction": "LEFT" if a_net_deg > 12.0 else ("RIGHT" if a_net_deg < -12.0 else "STRAIGHT_DEFLECT"),
+                        }
+                    )
+            i = max(j, i + 1)
+        else:
+            i += 1
+    return maneuvers
+
+
+def estimate_trajectory_entropy_bits(
+    timestamps: np.ndarray,
+    speed_m_s: np.ndarray,
+    yaw_rate_rad_s: np.ndarray,
+    maneuvers: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Pre-match geometric information content estimator (warns early on short/straight clips)."""
+    dt = np.clip(np.diff(timestamps), 1e-4, 2.0) if len(timestamps) >= 2 else np.zeros(0)
+    dist_m = float(np.sum(0.5 * (speed_m_s[:-1] + speed_m_s[1:]) * dt)) if len(dt) else 0.0
+    total_abs_turn_deg = float(math.degrees(np.sum(np.abs(0.5 * (yaw_rate_rad_s[:-1] + yaw_rate_rad_s[1:]) * dt)))) if len(dt) else 0.0
+
+    # Information bits heuristic calibrated to road network branching entropy:
+    # Each clean sharp turn contributes ~2.6 bits; hairpins/roundabouts ~4.5 bits; distance spacing ~0.8 bits/200m
+    bits = 0.0
+    n_turns = 0
+    n_rb = 0
+    for m in maneuvers:
+        if m["kind"] in ("ROUNDABOUT_LOOP", "CHICANE_ROUNDABOUT"):
+            bits += 4.5
+            n_rb += 1
+            n_turns += 1
+        elif m["kind"] == "HAIRPIN":
+            bits += 4.2
+            n_turns += 1
+        elif m["kind"] == "S_BEND":
+            bits += 3.2
+            n_turns += 1
+        elif abs(m["a_net_deg"]) >= 25.0:
+            bits += 2.6
+            n_turns += 1
+    bits += min(4.0, dist_m / 250.0)
+    if bits < 6.0 or dist_m < 120.0:
+        grade = "INSUFFICIENT"
+    elif bits < 12.0:
+        grade = "LOW"
+    elif bits < 20.0:
+        grade = "MODERATE"
+    else:
+        grade = "HIGH"
+    return {
+        "entropy_bits": round(bits, 1),
+        "grade": grade,
+        "total_dist_m": round(dist_m, 1),
+        "total_abs_turn_deg": round(total_abs_turn_deg, 1),
+        "maneuver_count": n_turns,
+        "roundabout_chicane_count": n_rb,
+    }
+
+
 def extract_video_motion(
     video_path: str | Path,
     fov_preset: str = "auto",
@@ -614,6 +1241,11 @@ def extract_video_motion(
     target_fps: float = 8.0,
     max_duration_sec: float = 120.0,
     output_preview_path: str | Path | None = None,
+    inference_mode: str = "offline",
+    speed_estimator: str = "ground_plane",
+    flow_backend: str = "dis",
+    camera_height_m: float = NOMINAL_CAM_HEIGHT_M,
+    return_extended: bool = False,
 ) -> dict[str, Any]:
     """Extract monocular visual odometry motion signals from a driving video.
 
@@ -621,17 +1253,21 @@ def extract_video_motion(
         video_path: Path to input video file.
         fov_preset: Camera horizontal FOV preset key from ``FOV_PRESETS``.
         hfov_deg: Optional explicit horizontal FOV in degrees (overrides ``fov_preset``).
-        privacy_blur: If True, applies heavy Gaussian blur to every frame BEFORE optical flow
-            and before preview export so plates/signs/faces are unreadable.
+        privacy_blur: If True, applies heavy Gaussian blur to every frame BEFORE optical flow,
+            depth estimation, and preview export so plates/signs/faces are unreadable.
         blur_ksize: Gaussian kernel size (forced odd and >= 25 when ``privacy_blur=True``).
         target_fps: Analysis sampling frequency in Hz (default 8.0).
         max_duration_sec: Maximum clip duration to process in seconds (default 120.0).
         output_preview_path: Optional path to export a browser-playable H.264 MP4 showing
             the exact analysis frames (blurred if ``privacy_blur=True``).
-
-    Returns:
-        Dictionary containing ``timestamps``, ``speed_m_s``, ``yaw_rate_rad_s``,
-        ``is_roundabout``, ``is_tunnel``, ``is_stopped``, and ``meta``.
+        inference_mode: ``"live"`` (100% strictly causal, bit-for-bit prefix invariant),
+            ``"fixed_lag"`` (short causal lag), or ``"offline"`` (zero-phase smoothing).
+        speed_estimator: ``"ground_plane"`` (default zero-GPU pitch-aware quadratic ground homography),
+            ``"depth"`` (GPU metric depth + Tukey-IRLS), or ``"fused"`` (uncertainty-weighted fusion).
+        camera_height_m: Assumed dashcam height above road plane in meters (default 1.35 m).
+        return_extended: If True, includes v2 extended fields (``speed_sigma``, ``yaw_sigma``,
+            ``maneuvers``, ``entropy``, ``driving_side_hint``, ``inference_mode``, etc.).
+            When False (default), returns the exact legacy 7-key + 14-meta-key schema.
     """
     t_start = time.perf_counter()
 
@@ -639,11 +1275,27 @@ def extract_video_motion(
     if not vpath.exists():
         raise FileNotFoundError(f"Video file not found: {vpath}")
 
+    mode_clean = str(inference_mode or "offline").strip().lower()
+    if mode_clean not in ("live", "fixed_lag", "offline"):
+        mode_clean = "offline"
+    is_causal = mode_clean in ("live", "fixed_lag")
+
+    est_clean = str(speed_estimator or "ground_plane").strip().lower()
+    need_depth = est_clean in ("depth", "fused")
+    flow_req = str(flow_backend or "dis").strip().lower()
+    use_raft = False
+    raft_model: _RaftFlowModel | None = None
+    if flow_req == "raft":
+        raft_model = _RaftFlowModel.get()
+        use_raft = raft_model.available
+    need_bgr = need_depth or use_raft
+
     eff_hfov = _resolve_hfov_deg(fov_preset, hfov_deg)
     preview_out = Path(output_preview_path) if output_preview_path is not None else None
 
     (
         gray_frames,
+        bgr_frames,
         timestamps,
         upper_luma,
         width,
@@ -657,11 +1309,21 @@ def extract_video_motion(
         privacy_blur=privacy_blur,
         blur_ksize=blur_ksize,
         output_preview_path=preview_out,
+        keep_bgr=need_bgr,
     )
 
     n_frames = len(gray_frames)
     dt = np.clip(np.diff(timestamps), 1e-4, 2.0)
     sample_fps = float(1.0 / max(float(np.median(dt)), 1e-4))
+
+    # Optional GPU metric depth on the EXACT (blurred if privacy_blur=True) analysis frames
+    depth_maps: list[np.ndarray] = []
+    depth_used = False
+    if need_depth and bgr_frames:
+        dm = _MetricDepthModel.get()
+        if dm.available:
+            depth_maps = dm.predict_batch(bgr_frames, out_w=width, out_h=height)
+            depth_used = len(depth_maps) == n_frames
 
     # Pinhole camera intrinsics
     fx = (0.5 * width) / math.tan(math.radians(eff_hfov * 0.5))
@@ -669,10 +1331,9 @@ def extract_video_motion(
     cx = 0.5 * (width - 1)
     cy = 0.5 * (height - 1)
 
-    # Precompute sampling grids (excluding top 15% sky and bottom 24% hood/dashboard)
     stride = max(4, min(FLOW_STRIDE, width // 40))
     y_top = max(0, int(round(0.15 * height)))
-    y_bot = min(height, int(round(0.76 * height)))
+    y_bot = min(height, int(round(0.78 * height)))
     x_left = max(0, int(round(0.03 * width)))
     x_right = min(width, int(round(0.97 * width)))
     if y_bot <= y_top + stride:
@@ -682,76 +1343,102 @@ def extract_video_motion(
 
     gy, gx = np.mgrid[y_top:y_bot:stride, x_left:x_right:stride]
     xn_grid = (gx.ravel().astype(np.float64) - cx) / fx
+    yn_grid = (gy.ravel().astype(np.float64) - cy) / fy
     a0 = 1.0 + xn_grid * xn_grid
     a1 = xn_grid
-    x_eff = float(np.dot(np.abs(xn_grid) ** 3, np.ones_like(xn_grid))) / (
-        float(np.dot(xn_grid, xn_grid)) + 1e-9
-    )
 
-    # Lower-middle road strip grid for vertical expansion exp_y: y in [0.52 H, 0.76 H]
-    yr_top = max(0, int(round(0.52 * height)))
-    yr_bot = min(height, int(round(0.76 * height)))
-    xr_left = max(0, int(round(0.05 * width)))
-    xr_right = min(width, int(round(0.95 * width)))
+    # Wide vertical road-and-horizon profiling band: y in [0.24 H, 0.88 H], x in [0.16 W, 0.84 W]
+    # Covers ANY dashcam mount (horizon 32%-62%, hood starting anywhere from 62%-95%!)
+    yr_top = max(0, int(round(0.24 * height)))
+    yr_bot = min(height, int(round(0.88 * height)))
+    xr_left = max(0, int(round(0.16 * width)))
+    xr_right = min(width, int(round(0.84 * width)))
     if yr_bot <= yr_top + stride:
-        yr_top, yr_bot = height // 2, height
+        yr_top, yr_bot = height // 4, height
     gy_r, gx_r = np.mgrid[yr_top:yr_bot:stride, xr_left:xr_right:stride]
     xn_road = (gx_r.ravel().astype(np.float64) - cx) / fx
     yn_road = (gy_r.ravel().astype(np.float64) - cy) / fy
-    y_eff = float(np.dot(yn_road * yn_road, yn_road)) / (
-        float(np.dot(yn_road, yn_road)) + 1e-9
-    )
 
-    # FOV-normalized speed proxy gains (calibrated to typical ~8-14 m/s urban driving)
-    gain_x = 7.2 / max(x_eff, 0.25)
-    gain_y = 1.25 / max(y_eff, 0.08)
-
-    # Crop vertical band passed to DIS slightly wider than analysis ROI ([0.12 H, 0.80 H])
-    # to cut ~32% wasted sky/hood pixels while avoiding variational border effects
-    crop_y0 = max(0, min(y_top, int(round(0.12 * height))))
-    crop_y1 = min(height, max(y_bot, yr_bot, int(round(0.80 * height))))
-    if crop_y1 - crop_y0 < 32:
-        crop_y0, crop_y1 = 0, height
+    # Full-frame DIS avoids pyramid edge artifacts on ultra-wide (e.g. KITTI) & blurred frames
+    crop_y0 = 0
+    crop_y1 = height
+    if use_raft:
+        crop_y0 = max(0, min(y_top, yr_top, int(round(0.10 * height))))
+        crop_y1 = min(height, max(y_bot, yr_bot, int(round(0.92 * height))))
+        if crop_y1 - crop_y0 < 32:
+            crop_y0, crop_y1 = 0, height
 
     gy_c = gy - crop_y0
     gy_rc = gy_r - crop_y0
 
-    # Camera intrinsics matrix K for depth-independent 2D epipolar yaw recovery
     K_mat = np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
 
-    # Strided correspondence grid for RANSAC Essential Matrix (~350-500 points -> <1 ms/frame)
-    e_stride = max(12, min(16, width // 30))
-    gy_e, gx_e = np.mgrid[y_top:y_bot:e_stride, x_left:x_right:e_stride]
+    # Aspect-ratio-aware dense Essential Matrix grid (y in [0.10 H, 0.74 H])
+    ye_top = max(0, int(round(0.10 * height)))
+    ye_bot = min(height, int(round(0.74 * height)))
+    if ye_bot <= ye_top + 16:
+        ye_top, ye_bot = y_top, y_bot
+    e_stride_x = max(10, min(14, width // 36))
+    e_stride_y = max(8, min(14, max(1, (ye_bot - ye_top) // 9)))
+    gy_e, gx_e = np.mgrid[ye_top:ye_bot:e_stride_y, x_left:x_right:e_stride_x]
     gy_ec = gy_e - crop_y0
     pts1_e = np.column_stack((gx_e.ravel(), gy_e.ravel())).astype(np.float64)
     xn_e = (gx_e.ravel().astype(np.float64) - cx) / fx
-    low_e_mask = gy_e.ravel() >= int(round(0.48 * height))
+    low_e_mask = gy_e.ravel() >= int(round(0.46 * height))
 
     dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+    if privacy_blur:
+        # Wider patch size resists 35x35 low-frequency blur washout on CPU fallback
+        dis.setPatchSize(12)
+        dis.setPatchStride(4)
 
     n_pairs = n_frames - 1
+    raft_flows: list[np.ndarray] = []
+    if use_raft and raft_model is not None and bgr_frames is not None and len(bgr_frames) == n_frames:
+        raft_flows = raft_model.compute_flows_batch(bgr_frames, crop_y0, crop_y1, batch_size=16, num_flow_updates=6)
+    flow_used_name = "raft_small_gpu" if len(raft_flows) == n_pairs else "dis_cpu"
+
     yaw_rate_pair = np.zeros(n_pairs, dtype=np.float64)
+    yaw_sigma_pair = np.full(n_pairs, 0.06, dtype=np.float64)
     speed_pair = np.zeros(n_pairs, dtype=np.float64)
-    trans_flow_pair = np.zeros(n_pairs, dtype=np.float64)
+    speed_gp_pair = np.zeros(n_pairs, dtype=np.float64)
+    speed_depth_pair = np.zeros(n_pairs, dtype=np.float64)
+    speed_sigma_pair = np.full(n_pairs, 2.0, dtype=np.float64)
     flow_p40_pair = np.zeros(n_pairs, dtype=np.float64)
+    disagreement_pair = np.zeros(n_pairs, dtype=np.float64)
+
+    # Online causal horizon/FOE/hood tracker (starts at center y_h=0, no hood cut until detected)
+    y_horizon_est = 0.0
+    y_hood_est = float(np.max(yn_road))
+    y_h_min_clamp = (0.28 * height - cy) / fy
+    y_h_max_clamp = (0.62 * height - cy) / fy
+    x_foe_est = 0.0
+    hood_obs_count = 0
 
     flow_buf: np.ndarray | None = None
     prev_crop = gray_frames[0][crop_y0:crop_y1, :]
     for i in range(n_pairs):
-        curr_crop = gray_frames[i + 1][crop_y0:crop_y1, :]
-        flow_buf = dis.calc(prev_crop, curr_crop, flow_buf)
-        prev_crop = curr_crop
+        gray_i = gray_frames[i]
+        if len(raft_flows) == n_pairs:
+            flow_buf = raft_flows[i]
+        else:
+            curr_crop = gray_frames[i + 1][crop_y0:crop_y1, :]
+            flow_buf = dis.calc(prev_crop, curr_crop, flow_buf)
+            prev_crop = curr_crop
+
+        # Texture gradient magnitude on exact analysis frame (blurred if privacy_blur=True)
+        gx_img = cv2.Sobel(gray_i, cv2.CV_32F, 1, 0, ksize=3)
+        gy_img = cv2.Sobel(gray_i, cv2.CV_32F, 0, 1, ksize=3)
+        grad_mag_road = np.hypot(gx_img[gy_r, gx_r], gy_img[gy_r, gx_r]).ravel().astype(np.float64)
 
         u_roi = flow_buf[gy_c, gx, 0].ravel().astype(np.float64)
         v_roi = flow_buf[gy_c, gx, 1].ravel().astype(np.float64)
+        u_road = flow_buf[gy_rc, gx_r, 0].ravel().astype(np.float64)
         v_road = flow_buf[gy_rc, gx_r, 1].ravel().astype(np.float64)
 
-        # Baseline pinhole Huber-IRLS (exact for pure rotation / zero-parallax pans)
-        dtheta_huber, exp_rate = _solve_horizontal_huber_irls(u_roi, a0, a1, fx)
-        exp_y = _solve_vertical_road_huber_irls(v_road, xn_road, yn_road, dtheta_huber, fy)
+        # ---- STEP 1: FULL 3-DoF ROTATION FIRST ----
+        dtheta_huber, _ = _solve_horizontal_huber_irls(u_roi, a0, a1, fx)
 
-        # Depth-independent 2D Epipolar Essential Matrix yaw recovery (immune to
-        # asymmetric building walls like tall wall on left + open park on right!)
         u_e = flow_buf[gy_ec, gx_e, 0].ravel().astype(np.float64)
         v_e = flow_buf[gy_ec, gx_e, 1].ravel().astype(np.float64)
         pts2_e = pts1_e + np.column_stack((u_e, v_e))
@@ -762,7 +1449,6 @@ def extract_video_motion(
             & (pts2_e[:, 1] < height)
         )
 
-        # Estimate pure translational parallax after subtracting Huber rotation
         u_res_e = u_e - fx * (1.0 + xn_e * xn_e) * dtheta_huber
         low_valid = low_e_mask & in_bounds
         trans_px = (
@@ -772,110 +1458,198 @@ def extract_video_motion(
         )
 
         dtheta = dtheta_huber
-        if trans_px >= 0.45 and int(np.sum(in_bounds)) >= 16:
-            E, mask_e = cv2.findEssentialMat(
-                pts1_e[in_bounds],
-                pts2_e[in_bounds],
-                K_mat,
-                method=cv2.RANSAC,
-                prob=0.99,
-                threshold=0.9,
-            )
+        R_final = _yaw_only_R(dtheta_huber)
+        rot_sigma = 0.05
+        e_method = getattr(cv2, "USAC_MAGSAC", cv2.RANSAC)
+        if trans_px >= 0.25 and int(np.sum(in_bounds)) >= 16:
+            try:
+                E, mask_e = cv2.findEssentialMat(
+                    pts1_e[in_bounds],
+                    pts2_e[in_bounds],
+                    K_mat,
+                    method=e_method,
+                    prob=0.995,
+                    threshold=0.85,
+                )
+            except cv2.error:
+                E, mask_e = None, None
             if E is not None and E.shape == (3, 3) and mask_e is not None:
                 inlier_ratio = float(np.mean(mask_e.ravel() > 0))
-                if inlier_ratio >= 0.35:
-                    n_pose, R_mat, t_vec, _ = cv2.recoverPose(
-                        E, pts1_e[in_bounds], pts2_e[in_bounds], K_mat, mask=mask_e
-                    )
-                    if n_pose >= 12:
-                        dyaw_e = math.atan2(float(R_mat[0, 2]), float(R_mat[2, 2]))
-                        # Guard against occasional degenerate Essential-matrix sign flip
-                        if abs(dyaw_e) < 0.45 and abs(dyaw_e - dtheta_huber) < 0.25:
+                if inlier_ratio >= 0.30:
+                    try:
+                        n_pose, R_mat, t_vec, _ = cv2.recoverPose(
+                            E, pts1_e[in_bounds], pts2_e[in_bounds], K_mat, mask=mask_e
+                        )
+                    except cv2.error:
+                        n_pose, R_mat, t_vec = 0, None, None
+                    if n_pose >= 12 and R_mat is not None and t_vec is not None:
+                        # Rodrigues axis-angle avoids Euler pitch/roll-to-yaw coupling!
+                        rvec, _ = cv2.Rodrigues(R_mat)
+                        dyaw_e = float(rvec[1, 0])  # rotation about camera +Y (downward) axis -> +LEFT!
+                        dpitch_e = float(rvec[0, 0])
+                        droll_e = float(rvec[2, 0])
+                        # Sanity check sign against R[0,2], R[2,2]
+                        dyaw_atan = math.atan2(float(R_mat[0, 2]), float(R_mat[2, 2]))
+                        if dyaw_e * dyaw_atan < 0.0:
+                            dyaw_e = dyaw_atan
+                        if (
+                            abs(dyaw_e) < 0.45
+                            and abs(dyaw_e - dtheta_huber) < 0.25
+                            and abs(dpitch_e) < 0.15
+                            and abs(droll_e) < 0.15
+                        ):
                             dtheta = dyaw_e
+                            R_final = R_mat
+                            rot_sigma = max(0.02, 0.08 * (1.0 - inlier_ratio))
+                            # Causally refine FOE (exact sign: X2 = X1 + t => FOE at x = +tx/tz, y = +ty/tz!)
+                            tz = float(t_vec[2, 0])
+                            if abs(dyaw_e) < 0.015 and abs(tz) > 0.7:
+                                tx_n = float(t_vec[0, 0]) / tz
+                                ty_n = float(t_vec[1, 0]) / tz
+                                if abs(tx_n) < 0.25 and abs(ty_n) < 0.25:
+                                    x_foe_est = 0.95 * x_foe_est + 0.05 * tx_n
+                                    if y_h_min_clamp <= ty_n <= y_h_max_clamp:
+                                        y_horizon_est = 0.96 * y_horizon_est + 0.04 * ty_n
 
         dt_i = float(dt[i])
         yaw_rate_pair[i] = float(np.clip(dtheta / dt_i, -2.5, 2.5))
+        yaw_sigma_pair[i] = rot_sigma / max(dt_i, 0.05)
 
-        # Recompute rotation-compensated lower-road translation flow using final dtheta
-        u_trans_final = u_e - fx * (1.0 + xn_e * xn_e) * dtheta
-        trans_px_final = (
-            float(np.percentile(np.hypot(u_trans_final[low_valid], v_e[low_valid]), 75))
-            if np.any(low_valid)
-            else 0.0
+        # ---- STEP 2: EXACT 3-DoF ROTATIONAL FLOW REMOVAL ----
+        u_rot_road, v_rot_road = _exact_rotational_flow(xn_road, yn_road, R_final, fx, fy)
+        u_tr_road = u_road - u_rot_road
+        v_tr_road = v_road - v_rot_road
+
+        # ---- STEP 2.5: CAUSAL AUTO HORIZON + EGO-HOOD DETECTION (UNIVERSAL ACROSS ALL DASHCAMS!) ----
+        # Restrict to central lane corridor (|x_n - x_foe| < 0.32) so roadside walls/parked cars
+        # never distort ground-plane horizon/hood profiling!
+        if abs(dtheta) < 0.03:
+            center_h = np.abs(xn_road - x_foe_est) < 0.32
+            if int(np.sum(center_h)) >= 24:
+                yh_f, yhood_f = _estimate_horizon_and_hood_from_flow(v_tr_road[center_h], yn_road[center_h])
+            else:
+                yh_f, yhood_f = _estimate_horizon_and_hood_from_flow(v_tr_road, yn_road)
+            if yh_f is not None and y_h_min_clamp <= yh_f <= y_h_max_clamp:
+                alpha_h = 0.35 if hood_obs_count < 6 else 0.08
+                y_horizon_est = (1.0 - alpha_h) * y_horizon_est + alpha_h * yh_f
+            if yhood_f is not None and yhood_f > y_horizon_est + 0.08:
+                alpha_hd = 0.35 if hood_obs_count < 6 else 0.08
+                y_hood_est = (1.0 - alpha_hd) * y_hood_est + alpha_hd * yhood_f
+                hood_obs_count += 1
+
+        # ---- STEP 3: TEXTURE-WEIGHTED QUADRATIC GROUND-PLANE HOMOGRAPHY SPEED ----
+        ds_gp, sig_gp, inl_gp = _solve_quadratic_ground_plane_tukey(
+            v_tr_road=v_tr_road,
+            u_tr_road=u_tr_road,
+            xn_road=xn_road,
+            yn_road=yn_road,
+            grad_road=grad_mag_road,
+            fx=fx,
+            fy=fy,
+            y_horizon=y_horizon_est,
+            y_hood_max=y_hood_est,
+            x_foe=x_foe_est,
+            h_cam=camera_height_m,
         )
-        trans_flow_pair[i] = trans_px_final / (fx * dt_i)
+        v_gp = float(np.clip(ds_gp / dt_i, 0.0, 42.0))
+        speed_gp_pair[i] = v_gp
 
-        exp_x_s = max(0.0, exp_rate / dt_i)
-        exp_y_s = max(0.0, exp_y / dt_i)
-        v_x = gain_x * exp_x_s
-        v_y = gain_y * exp_y_s
-        speed_pair[i] = float(np.clip(0.50 * v_x + 0.50 * v_y, 0.0, 40.0))
+        # ---- STEP 4: OPTIONAL METRIC DEPTH-WEIGHTED SPEED & UNCERTAINTY FUSION ----
+        v_depth = v_gp
+        sig_depth = 1.0
+        inl_depth = 0.0
+        if depth_used:
+            u_rot_roi, v_rot_roi = _exact_rotational_flow(xn_grid, yn_grid, R_final, fx, fy)
+            u_tr_roi = u_roi - u_rot_roi
+            v_tr_roi = v_roi - v_rot_roi
+            d_roi = depth_maps[i][gy, gx].ravel().astype(np.float64)
+            ds_d, sig_depth, inl_depth = _solve_depth_weighted_tukey(
+                u_tr=u_tr_roi,
+                v_tr=v_tr_roi,
+                xn=xn_grid,
+                yn=yn_grid,
+                depth_m=d_roi,
+                fx=fx,
+                fy=fy,
+                x_foe=x_foe_est,
+                y_foe=y_horizon_est,
+            )
+            v_depth = float(np.clip(ds_d / dt_i, 0.0, 45.0))
+            speed_depth_pair[i] = v_depth
 
-        # 40th percentile normalized optical flow magnitude (robust against cross-traffic)
+        if est_clean == "depth" and depth_used:
+            speed_pair[i] = v_depth
+            speed_sigma_pair[i] = max(0.6, sig_depth * 25.0)
+        elif est_clean == "fused" and depth_used:
+            # Inverse-variance fusion weighted by Tukey inlier support + disagreement tracking
+            w_gp = max(0.05, inl_gp / max(sig_gp * sig_gp, 1e-5))
+            w_dp = max(0.05, 1.35 * inl_depth / max(sig_depth * sig_depth, 1e-5))
+            # On very smooth asphalt where ground-plane v_gp collapses near 0 while depth flow is strong
+            if v_gp < 1.2 and v_depth > 3.0 and inl_depth > 0.35:
+                w_gp *= 0.15
+            speed_pair[i] = float(np.clip((w_gp * v_gp + w_dp * v_depth) / (w_gp + w_dp), 0.0, 45.0))
+            disagreement_pair[i] = abs(v_gp - v_depth)
+            speed_sigma_pair[i] = max(0.5, 0.35 * abs(v_gp - v_depth) + 0.5)
+        else:
+            speed_pair[i] = v_gp
+            speed_sigma_pair[i] = max(0.6, (sig_gp / max(inl_gp, 0.15)) * 18.0)
+
         mag_norm_s = np.hypot(u_roi, v_roi) / (fx * dt_i)
         flow_p40_pair[i] = float(np.percentile(mag_norm_s, 40))
 
-    # Calibrate real-world smooth-asphalt speed proxy cleanly:
-    # When forward translation flow is active but flat asphalt underestimates raw expansion
-    # speed (< 5.5 m/s median), blend with normalized lower-road translation speed so typical
-    # driving sits near ~10.5 m/s (right inside our matcher's 0.60x..1.78x scale grid!)
-    active_trans = trans_flow_pair > 0.015
-    if np.sum(active_trans) >= max(4, int(0.15 * n_pairs)):
-        med_exp_spd = float(np.median(speed_pair[active_trans]))
-        med_tf = float(np.median(trans_flow_pair[active_trans]))
-        if med_exp_spd < 6.0 and med_tf > 0.02:
-            # Blend smooth relative translation speed scaled to nominal 10.5 m/s urban cruise
-            tf_spd = np.where(active_trans, trans_flow_pair * (10.5 / med_tf), 0.0)
-            speed_pair = np.clip(0.25 * speed_pair + 0.75 * tf_spd, 0.0, 35.0)
+    # Map interval measurements to timestamps (strictly causal in LIVE mode!)
+    raw_yaw_frame = _pairs_to_frames(yaw_rate_pair, dt, causal=is_causal)
+    raw_speed_frame = _pairs_to_frames(speed_pair, dt, causal=is_causal)
+    flow_p40_frame = _pairs_to_frames(flow_p40_pair, dt, causal=is_causal)
+    speed_sigma_frame = _pairs_to_frames(speed_sigma_pair, dt, causal=is_causal)
+    yaw_sigma_frame = _pairs_to_frames(yaw_sigma_pair, dt, causal=is_causal)
 
-    # Map frame-pair measurements symmetrically onto N timestamps
-    raw_yaw_frame = _pairs_to_frames(yaw_rate_pair, dt)
-    raw_speed_frame = _pairs_to_frames(speed_pair, dt)
-    flow_p40_frame = _pairs_to_frames(flow_p40_pair, dt)
-
-    # Detect stationary intervals BEFORE smoothing eats stop edges
     is_stopped = _detect_stopped(
         raw_speed_frame=raw_speed_frame,
         raw_yaw_frame=raw_yaw_frame,
         flow_p40_frame=flow_p40_frame,
         sample_fps=sample_fps,
+        causal=is_causal,
     )
 
-    # Gentle zero-phase Gaussian temporal smoothing (sigma ~ 0.25 s)
-    sigma_samples = max(0.5, 0.25 * sample_fps)
+    # Temporal smoothing: strictly causal EMA in LIVE/FIXED_LAG, zero-phase Gaussian in OFFLINE
     if n_frames >= 4:
-        yaw_rate_rad_s = gaussian_filter1d(raw_yaw_frame, sigma=sigma_samples, mode="nearest")
-        speed_m_s = gaussian_filter1d(raw_speed_frame, sigma=sigma_samples, mode="nearest")
+        if is_causal:
+            yaw_rate_rad_s = _causal_ema(raw_yaw_frame, tau_sec=0.22, dt=dt)
+            speed_m_s = _causal_ema(raw_speed_frame, tau_sec=0.28, dt=dt)
+        else:
+            sigma_samples = max(0.5, 0.25 * sample_fps)
+            yaw_rate_rad_s = gaussian_filter1d(raw_yaw_frame, sigma=sigma_samples, mode="nearest")
+            speed_m_s = gaussian_filter1d(raw_speed_frame, sigma=sigma_samples, mode="nearest")
     else:
         yaw_rate_rad_s = raw_yaw_frame.copy()
         speed_m_s = raw_speed_frame.copy()
 
     speed_m_s = np.maximum(speed_m_s, 0.0)
-
-    # Zero-clamp tiny drift on stationary frames
     stopped_mask = is_stopped == 1
     speed_m_s[stopped_mask] = 0.0
     yaw_rate_rad_s[stopped_mask] = 0.0
 
-    # Semantic cues: roundabout & tunnel
     is_roundabout, roundabout_detected, roundabout_spin = _detect_roundabout(
         timestamps=timestamps,
         speed_m_s=speed_m_s,
         yaw_rate_rad_s=yaw_rate_rad_s,
         is_stopped=is_stopped,
         sample_fps=sample_fps,
+        causal=is_causal,
     )
     is_tunnel, tunnel_detected = _detect_tunnel(
         timestamps=timestamps,
         upper_luma=upper_luma,
         sample_fps=sample_fps,
+        causal=is_causal,
     )
 
     process_ms = (time.perf_counter() - t_start) * 1000.0
     duration_sec = float(timestamps[-1] - timestamps[0]) if n_frames >= 2 else 0.0
     stopped_pct = float(100.0 * np.mean(is_stopped))
 
-    return {
+    base_result: dict[str, Any] = {
         "timestamps": timestamps.astype(np.float64, copy=False),
         "speed_m_s": speed_m_s.astype(np.float64, copy=False),
         "yaw_rate_rad_s": yaw_rate_rad_s.astype(np.float64, copy=False),
@@ -899,3 +1673,27 @@ def extract_video_motion(
             "preview_path": written_preview_path,
         },
     }
+
+    if return_extended:
+        maneuvers = extract_compound_maneuvers(timestamps, speed_m_s, yaw_rate_rad_s, is_stopped)
+        entropy = estimate_trajectory_entropy_bits(timestamps, speed_m_s, yaw_rate_rad_s, maneuvers)
+        driving_side_hint = (
+            "RHT" if roundabout_spin == "CCW" else ("LHT" if roundabout_spin == "CW" else None)
+        )
+        base_result["speed_sigma"] = speed_sigma_frame.astype(np.float64, copy=False)
+        base_result["yaw_sigma"] = yaw_sigma_frame.astype(np.float64, copy=False)
+        base_result["maneuvers"] = maneuvers
+        base_result["entropy"] = entropy
+        base_result["vo_v2"] = {
+            "inference_mode": mode_clean,
+            "speed_estimator": est_clean,
+            "flow_backend": flow_used_name,
+            "depth_used": depth_used,
+            "y_horizon_est": round(y_horizon_est, 4),
+            "y_hood_est": round(y_hood_est, 4),
+            "x_foe_est": round(x_foe_est, 4),
+            "mean_disagreement_m_s": round(float(np.mean(disagreement_pair)), 2) if len(disagreement_pair) else 0.0,
+            "driving_side_hint": driving_side_hint,
+        }
+
+    return base_result

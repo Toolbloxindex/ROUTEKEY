@@ -1,188 +1,481 @@
 /* ==========================================================================
-   DRIFTGEIST — Interactive Tactical Map, Particle Collapse & Telemetry Engine
+   DRIFTGEIST — Trajectory Geolocation Workbench client (API v2)
+
+   Endpoints:
+     GET  /api/status              host, capabilities, active map, inventory, storage
+     GET  /api/clues/search        geocode + Geofabrik catalog footprint preview
+     POST /api/map/load            city extract | cached map | region shard
+     POST /api/storage/prune       LRU cache hygiene
+     POST /api/locate-video        multipart video geolocation (fail-closed privacy)
+     POST /api/stress-test         blind route benchmark with ground truth
+     GET  /api/benchmarks/samples  local reference clip manifest
+     GET  /api/video/{job_id}      blurred preview (served via <video src>)
    ========================================================================== */
 
 (() => {
   "use strict";
 
-  // --------------------------------------------------------------------------
-  // Application State
-  // --------------------------------------------------------------------------
-  const appState = {
-    map: null,
-    mapReady: false,
-    activeMap: null,
-    cachedMaps: [],
-    currentResult: null,
-    selectedCandidateRank: 1,
-    selectedVideoFile: null,
+  // ------------------------------------------------------------------------
+  // Constants
+  // ------------------------------------------------------------------------
+  const WORLD_VIEW = { center: [12, 28], zoom: 1.35 };
+  const SYM_SCORE_DELTA = 2.6; // backend MULTI_MODAL_SYMMETRY score window
+  const CUTOFF_SPREAD_M = 260; // backend anonymity cutoff spread threshold
+  const COMPILE_CAP_MB = 950; // backend raw PBF safety cap
+  const VIDEO_EXTS = [".mp4", ".mov", ".webm", ".mkv"];
 
-    // Playback engine
-    isPlaying: false,
-    playbackTimeSec: 0,
-    durationSec: 0,
-    playbackSpeed: 1.0,
-    lastRafTs: null,
-    rafId: null,
-    lastRenderedSnapIdx: -1,
-    lastFollowPanTs: 0,
-    hasSyncedVideo: false,
+  const COLOR = {
+    blue: "#3B82F6",
+    blue2: "#60A5FA",
+    green: "#2EA043",
+    amber: "#D29922",
+    red: "#F85149",
+    neutral: "#A4AEBB",
+    ink: "#0B0D10",
+    text: "#E3E8EF",
+    gt: "#D0D7E2",
   };
 
-  // --------------------------------------------------------------------------
-  // DOM References
-  // --------------------------------------------------------------------------
+  const STATE_COLOR = {
+    lock: COLOR.green,
+    track: COLOR.blue2,
+    sym: COLOR.amber,
+    search: COLOR.neutral,
+    out: COLOR.red,
+  };
+
+  const STATUS = {
+    PINPOINT_LOCK: {
+      cls: "st-lock",
+      label: "PINPOINT LOCK",
+      beacon: "lock",
+      text: "Single dominant hypothesis. Posterior mass is concentrated within 100 m with negligible out-of-map probability.",
+    },
+    ROAD_IDENTIFIED: {
+      cls: "st-road",
+      label: "ROAD IDENTIFIED",
+      beacon: "track",
+      text: "A dominant road corridor is identified, but position along it is not pinpointed. Treat as a corridor, not a fix.",
+    },
+    REGION_IDENTIFIED: {
+      cls: "st-region",
+      label: "REGION IDENTIFIED",
+      beacon: "track",
+      text: "Posterior is concentrated within roughly 1 km. The specific road is not resolved.",
+    },
+    MULTI_MODAL_SYMMETRY: {
+      cls: "st-symmetry",
+      label: "MULTI-MODAL SYMMETRY",
+      beacon: "sym",
+      text: "Several geometrically symmetric corridors explain the trajectory almost equally well. All symmetric hypotheses are highlighted; rank #1 is not a reliable fix.",
+    },
+    SEARCHING: {
+      cls: "st-searching",
+      label: "SEARCHING",
+      beacon: "search",
+      text: "The posterior has not converged. The clip does not contain enough distinctive maneuvers for this map.",
+    },
+    OUT_OF_MAP: {
+      cls: "st-out",
+      label: "OUT OF MAP",
+      beacon: "out",
+      text: "The trajectory does not match the active region, or map coverage is incomplete. Load a different region or widen the radius before re-running.",
+    },
+  };
+
+  const LEGACY_STATUS = {
+    LOCKED: "PINPOINT_LOCK",
+    CONVERGING: "ROAD_IDENTIFIED",
+    AMBIGUOUS: "SEARCHING",
+    OUT_OF_MAP: "OUT_OF_MAP",
+  };
+
+  const STATE_CLASSES = ["st-idle", "st-lock", "st-road", "st-region", "st-symmetry", "st-searching", "st-out", "st-error"];
+
+  const MODE_SHORT = { offline: "OFFLINE", live: "LIVE", fixed_lag: "FIXED-LAG" };
+
+  const ESTIMATOR_LABEL = {
+    ground_plane: "Ground Plane",
+    fused: "Fused (GP + Depth)",
+    depth: "Metric Depth",
+  };
+
+  const SOURCE_KIND_LABEL = { overpass: "CITY", pbf_shard: "SHARD", subgraph: "SUBGRAPH" };
+
+  const MANEUVER_LABEL = {
+    TURN: "Turn",
+    HAIRPIN: "Hairpin",
+    S_BEND: "S-bend",
+    CHICANE_ROUNDABOUT: "Chicane/RB",
+    ROUNDABOUT_LOOP: "Roundabout",
+  };
+
+  const DIR_LABEL = { LEFT: "LEFT", RIGHT: "RIGHT", STRAIGHT_DEFLECT: "DEFL" };
+
+  // ------------------------------------------------------------------------
+  // DOM
+  // ------------------------------------------------------------------------
   const $ = (id) => document.getElementById(id);
 
   const dom = {
-    // Top bar
-    activeCityName: $("activeCityName"),
-    activeCityMeta: $("activeCityMeta"),
-    cityStatusDot: $("cityStatusDot"),
-    chipLabel: $("chipLabel"),
-    solveTimeBadge: $("solveTimeBadge"),
-    lockStatusPill: $("lockStatusPill"),
-    lockStatusText: $("lockStatusText"),
-    lockConfText: $("lockConfText"),
+    workspace: $("workspace"),
 
-    // Map selector
-    cachedCountBadge: $("cachedCountBadge"),
-    quickCityPills: $("quickCityPills"),
-    mapLoadForm: $("mapLoadForm"),
-    cityQueryInput: $("cityQueryInput"),
-    loadMapBtn: $("loadMapBtn"),
-    loadMapBtnText: $("loadMapBtnText"),
+    // Top bar
+    brandVersion: $("brandVersion"),
+    activeMapName: $("activeMapName"),
+    activeMapSource: $("activeMapSource"),
+    activeMapMeta: $("activeMapMeta"),
+    serverDot: $("serverDot"),
+    sysChip: $("sysChip"),
+    sysCores: $("sysCores"),
+    capDepth: $("capDepth"),
+    capRust: $("capRust"),
+    solveTime: $("solveTime"),
+    statusBadge: $("statusBadge"),
+    statusBadgeText: $("statusBadgeText"),
+    statusBadgeConf: $("statusBadgeConf"),
+
+    // Scope & clues
+    clueStatus: $("clueStatus"),
+    clueForm: $("clueForm"),
+    clueInput: $("clueInput"),
+    clueSearchBtn: $("clueSearchBtn"),
+    pickOnMapBtn: $("pickOnMapBtn"),
+    drivingSideGroup: $("drivingSideGroup"),
     radiusSlider: $("radiusSlider"),
     radiusValue: $("radiusValue"),
-    mapNotice: $("mapNotice"),
+    clueEmpty: $("clueEmpty"),
+    cityOptionGroup: $("cityOptionGroup"),
+    cityOption: $("cityOption"),
+    regionGroup: $("regionGroup"),
+    regionCount: $("regionCount"),
+    regionList: $("regionList"),
+    clueNotice: $("clueNotice"),
 
-    // Mode tabs
-    tabVideoBtn: $("tabVideoBtn"),
-    tabStressBtn: $("tabStressBtn"),
+    // Installed & storage
+    installedCount: $("installedCount"),
+    installedList: $("installedList"),
+    storageUsed: $("storageUsed"),
+    storageBudget: $("storageBudget"),
+    storageMeter: $("storageMeter"),
+    storageBarMaps: $("storageBarMaps"),
+    storageBarShards: $("storageBarShards"),
+    storageBarJobs: $("storageBarJobs"),
+    storageBreakdown: $("storageBreakdown"),
+    pruneTarget: $("pruneTarget"),
+    pruneBtn: $("pruneBtn"),
+    storageNotice: $("storageNotice"),
+
+    // Tabs
+    tabVideo: $("tabVideo"),
+    tabBenchmark: $("tabBenchmark"),
     paneVideo: $("paneVideo"),
-    paneStress: $("paneStress"),
+    paneBenchmark: $("paneBenchmark"),
 
-    // Video mode
+    // Video
     videoDropzone: $("videoDropzone"),
     videoFileInput: $("videoFileInput"),
     dropzoneTitle: $("dropzoneTitle"),
-    dropzoneSub: $("dropzoneSub"),
-    privacyToggleCard: $("privacyToggleCard"),
-    privacyBlurToggle: $("privacyBlurToggle"),
+    dropzoneMeta: $("dropzoneMeta"),
+    videoClearBtn: $("videoClearBtn"),
+    privacyRow: $("privacyRow"),
+    privacyToggle: $("privacyToggle"),
+    privacyState: $("privacyState"),
+    privacyWarn: $("privacyWarn"),
+    inferenceModeSelect: $("inferenceModeSelect"),
+    speedEstimatorSelect: $("speedEstimatorSelect"),
     fovSelect: $("fovSelect"),
-    maxDurSelect: $("maxDurSelect"),
-    locateVideoBtn: $("locateVideoBtn"),
-    locateVideoBtnText: $("locateVideoBtnText"),
+    maxDurationSelect: $("maxDurationSelect"),
+    depthNote: $("depthNote"),
+    runVideoBtn: $("runVideoBtn"),
+    runVideoLabel: $("runVideoLabel"),
     videoNotice: $("videoNotice"),
-    videoPlayerCard: $("videoPlayerCard"),
+    videoPreview: $("videoPreview"),
     syncedVideo: $("syncedVideo"),
-    videoBlurStamp: $("videoBlurStamp"),
-    videoTimeStamp: $("videoTimeStamp"),
-    videoMetaStrip: $("videoMetaStrip"),
+    videoTimestamp: $("videoTimestamp"),
+    videoPrivacyStamp: $("videoPrivacyStamp"),
+    videoMeta: $("videoMeta"),
+    refClips: $("refClips"),
+    refClipCount: $("refClipCount"),
+    refClipList: $("refClipList"),
 
-    // Stress test mode
+    // Benchmark
     scaleErrorSlider: $("scaleErrorSlider"),
     scaleErrorValue: $("scaleErrorValue"),
     yawNoiseSlider: $("yawNoiseSlider"),
     yawNoiseValue: $("yawNoiseValue"),
     minTurnsSlider: $("minTurnsSlider"),
     minTurnsValue: $("minTurnsValue"),
-    preferRoundaboutCheck: $("preferRoundaboutCheck"),
-    roundaboutHint: $("roundaboutHint"),
-    runStressBtn: $("runStressBtn"),
-    runStressBtnText: $("runStressBtnText"),
-    stressNotice: $("stressNotice"),
-    stressEvalCard: $("stressEvalCard"),
-    evalTop1Err: $("evalTop1Err"),
-    evalMeanErr: $("evalMeanErr"),
-    evalRank: $("evalRank"),
-    evalScale: $("evalScale"),
+    benchModeGroup: $("benchModeGroup"),
+    preferRoundabout: $("preferRoundabout"),
+    roundaboutAvail: $("roundaboutAvail"),
+    benchSeed: $("benchSeed"),
+    runBenchBtn: $("runBenchBtn"),
+    runBenchLabel: $("runBenchLabel"),
+    benchNotice: $("benchNotice"),
+    scorecard: $("scorecard"),
+    scSeed: $("scSeed"),
+    scEndpoint: $("scEndpoint"),
+    scSymmetric: $("scSymmetric"),
+    scOverlap: $("scOverlap"),
+    scRank: $("scRank"),
+    scPass: $("scPass"),
+    scTop3: $("scTop3"),
+    scScale: $("scScale"),
 
-    // Telemetry HUD
-    telemetryDistBadge: $("telemetryDistBadge"),
-    ghostCanvas: $("ghostCanvas"),
-    ghostSpeedReadout: $("ghostSpeedReadout"),
-    ghostAnchorReadout: $("ghostAnchorReadout"),
-    ghostScaleBar: $("ghostScaleBar"),
-    compassNeedleGroup: $("compassNeedleGroup"),
-    compassYawVal: $("compassYawVal"),
-    compassHdgVal: $("compassHdgVal"),
-    turnsCountBadge: $("turnsCountBadge"),
-    turnBadgesList: $("turnBadgesList"),
-    anonymityBadge: $("anonymityBadge"),
-    anonymitySafeZone: $("anonymitySafeZone"),
-    anonymityExposedZone: $("anonymityExposedZone"),
-    anonymityCutoffPin: $("anonymityCutoffPin"),
-    anonymityPlayhead: $("anonymityPlayhead"),
-    anonymityCaption: $("anonymityCaption"),
+    // Map toolbar
+    lyrParticles: $("lyrParticles"),
+    lyrBeacon: $("lyrBeacon"),
+    lyrFollow: $("lyrFollow"),
+    lyrTop5: $("lyrTop5"),
+    lyrGroundTruth: $("lyrGroundTruth"),
+    lyrBbox: $("lyrBbox"),
+    lyrPin: $("lyrPin"),
+    btnFitView: $("btnFitView"),
+    btnWorldView: $("btnWorldView"),
 
-    // Map overlays
-    mapBusyOverlay: $("mapBusyOverlay"),
+    // Map viewport
+    mapEl: $("map"),
+    mapBusy: $("mapBusy"),
+    mapBusyBox: $("mapBusyBox"),
     mapBusyText: $("mapBusyText"),
-    toggleParticles: $("toggleParticles"),
-    togglePinpoint: $("togglePinpoint"),
-    toggleFollowCam: $("toggleFollowCam"),
-    toggleAltRoutes: $("toggleAltRoutes"),
-    gtToggleWrap: $("gtToggleWrap"),
-    toggleGroundTruth: $("toggleGroundTruth"),
-    livePinpointHud: $("livePinpointHud"),
-    pinpointStateText: $("pinpointStateText"),
-    pinpointConfText: $("pinpointConfText"),
-    pinpointStreetText: $("pinpointStreetText"),
-    pinpointCoordsText: $("pinpointCoordsText"),
-    candidatesDrawer: $("candidatesDrawer"),
-    candidatesDrawerHeader: $("candidatesDrawerHeader"),
-    candidatesCount: $("candidatesCount"),
-    candidatesList: $("candidatesList"),
+    mapBusyElapsed: $("mapBusyElapsed"),
+    pickHint: $("pickHint"),
+    mapHud: $("mapHud"),
+    hudState: $("hudState"),
+    hudConf: $("hudConf"),
+    hudSource: $("hudSource"),
+    hudCoords: $("hudCoords"),
+    hudStreet: $("hudStreet"),
+    hudSpread: $("hudSpread"),
+    basemapNote: $("basemapNote"),
+    cursorReadout: $("cursorReadout"),
 
-    // Playback bar
-    playPauseBtn: $("playPauseBtn"),
-    playPauseIcon: $("playPauseIcon"),
-    playbackTimeText: $("playbackTimeText"),
-    playbackStepText: $("playbackStepText"),
-    scrubberMarkers: $("scrubberMarkers"),
-    timelineScrubber: $("timelineScrubber"),
-    playbackSpreadText: $("playbackSpreadText"),
-    playbackEssText: $("playbackEssText"),
+    // Playback
+    stepBackBtn: $("stepBackBtn"),
+    playBtn: $("playBtn"),
+    playIcon: $("playIcon"),
+    stepFwdBtn: $("stepFwdBtn"),
+    playbackTime: $("playbackTime"),
+    playbackStep: $("playbackStep"),
+    scrubberTicks: $("scrubberTicks"),
+    scrubber: $("scrubber"),
+    replaySourceGroup: $("replaySourceGroup"),
+    speedGroup: $("speedGroup"),
+    pbSpread: $("pbSpread"),
+    pbEss: $("pbEss"),
+
+    // Posterior
+    pP25: $("pP25"),
+    pP25Bar: $("pP25Bar"),
+    pP100: $("pP100"),
+    pP100Bar: $("pP100Bar"),
+    pP1000: $("pP1000"),
+    pP1000Bar: $("pP1000Bar"),
+    pNull: $("pNull"),
+    pNullBar: $("pNullBar"),
+    pNeff: $("pNeff"),
+    pMargin: $("pMargin"),
+    pCoverage: $("pCoverage"),
+    pCoverageBar: $("pCoverageBar"),
+    pEntropy: $("pEntropy"),
+    pEntropyGrade: $("pEntropyGrade"),
+
+    // Runline
+    retrievalTag: $("retrievalTag"),
+    retrievalLine: $("retrievalLine"),
+    runMetaLine: $("runMetaLine"),
+
+    // Dock
+    odoSpeed: $("odoSpeed"),
+    odoYaw: $("odoYaw"),
+    odoDist: $("odoDist"),
+    odoHdg: $("odoHdg"),
+    odoCanvas: $("odoCanvas"),
+    maneuverCount: $("maneuverCount"),
+    maneuverList: $("maneuverList"),
+    cutoffBadge: $("cutoffBadge"),
+    cutoffSafe: $("cutoffSafe"),
+    cutoffExposed: $("cutoffExposed"),
+    cutoffPin: $("cutoffPin"),
+    cutoffPlayhead: $("cutoffPlayhead"),
+    cutoffCaption: $("cutoffCaption"),
+
+    // Hypotheses
+    hypToggleBtn: $("hypToggleBtn"),
+    hypToggleIcon: $("hypToggleIcon"),
+    hypCount: $("hypCount"),
+    assessment: $("assessment"),
+    assessState: $("assessState"),
+    assessMode: $("assessMode"),
+    assessText: $("assessText"),
+    hypModeNote: $("hypModeNote"),
+    hypList: $("hypList"),
   };
 
-  // --------------------------------------------------------------------------
-  // Formatting & Math Utilities
-  // --------------------------------------------------------------------------
-  function formatClock(sec) {
-    const s = Math.max(0, Number(sec) || 0);
-    const mins = Math.floor(s / 60);
-    const rem = s - mins * 60;
-    const whole = Math.floor(rem);
-    const tenths = Math.floor((rem - whole) * 10);
-    return `${mins}:${String(whole).padStart(2, "0")}.${tenths}`;
+  // ------------------------------------------------------------------------
+  // State
+  // ------------------------------------------------------------------------
+  const S = {
+    // Server / inventory
+    activeMap: null,
+    cachedMaps: [],
+    shards: [],
+    storage: null,
+    depthReady: false,
+    rustReady: false,
+    fovPopulated: false,
+    statusRetryTimer: null,
+
+    // Scope
+    drivingSide: "auto",
+    benchMode: "offline",
+    clue: { timer: null, ctrl: null, seq: 0, last: null },
+    pick: null,
+    pickArmed: false,
+
+    // Work
+    busy: { kind: null, t0: 0, timer: null, btn: null },
+    file: null,
+    refClips: [],
+
+    // Result
+    result: null,
+    kind: null,
+    mode: "offline",
+    statusKey: null,
+    t0: 0,
+    duration: 0,
+    snaps: [],
+    snapTimes: [],
+    ghost: [],
+    ghostBounds: null,
+    heading0: Math.PI / 2,
+    lastRelHdg: 0,
+    maneuvers: [],
+    manState: "",
+    cutoffT: null,
+    selectedRank: 1,
+    symRanks: new Set(),
+    replaySource: "map",
+    revealed: true,
+
+    // Playback
+    t: 0,
+    playing: false,
+    speed: 1,
+    rafId: null,
+    lastTs: null,
+    hasVideo: false,
+    lastSnapIdx: -2,
+    lastPoseKey: "",
+    causalTrailIdx: -2,
+    causalTrail: [],
+    lastFollowTs: 0,
+
+    // Map
+    map: null,
+    mapReady: false,
+    basemapErrors: 0,
+    basemapOk: false,
+  };
+
+  // ------------------------------------------------------------------------
+  // Formatting
+  // ------------------------------------------------------------------------
+  const NF0 = new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 });
+
+  const isNum = (v) => v !== null && v !== undefined && v !== "" && typeof v !== "boolean" && Number.isFinite(Number(v));
+  const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+
+  function fmtInt(v) {
+    return isNum(v) ? NF0.format(Math.round(Number(v))) : "—";
   }
 
-  function formatShortClock(sec) {
-    const s = Math.max(0, Math.round(Number(sec) || 0));
-    const mins = Math.floor(s / 60);
-    const rem = s % 60;
-    return `${mins}:${String(rem).padStart(2, "0")}`;
+  function fmtFixed(v, d = 1) {
+    return isNum(v) ? Number(v).toFixed(d) : "—";
   }
 
-  function formatBytes(bytes) {
-    if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  function fmtProb(v) {
+    return isNum(v) ? Number(v).toFixed(3) : "—";
+  }
+
+  function fmtPct(v, d = 1) {
+    return isNum(v) ? `${Number(v).toFixed(d)}%` : "—";
+  }
+
+  function fmtMB(v) {
+    if (!isNum(v)) return "—";
+    const n = Number(v);
+    if (n >= 100) return n.toFixed(0);
+    if (n >= 10) return n.toFixed(1);
+    return n.toFixed(2);
+  }
+
+  function fmtMs(v) {
+    return isNum(v) ? `${NF0.format(Math.round(Number(v)))} ms` : "—";
+  }
+
+  function fmtMeters(v) {
+    if (!isNum(v)) return "—";
+    const m = Number(v);
+    const a = Math.abs(m);
+    if (a >= 10000) return `${(m / 1000).toFixed(1)} km`;
+    if (a >= 1000) return `${(m / 1000).toFixed(2)} km`;
+    if (a >= 100) return `${Math.round(m)} m`;
+    return `${m.toFixed(1)} m`;
+  }
+
+  function fmtBytes(bytes) {
+    if (!isNum(bytes) || bytes <= 0) return "0 B";
     const units = ["B", "KB", "MB", "GB"];
-    let idx = 0;
-    let val = bytes;
-    while (val >= 1024 && idx < units.length - 1) {
-      val /= 1024;
-      idx += 1;
+    let v = Number(bytes);
+    let i = 0;
+    while (v >= 1024 && i < units.length - 1) {
+      v /= 1024;
+      i += 1;
     }
-    return `${val.toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`;
+    return `${v.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
   }
 
-  function formatMeters(m) {
-    if (m === null || m === undefined || !Number.isFinite(Number(m))) return "--";
-    const v = Number(m);
-    if (v >= 1000) return `${(v / 1000).toFixed(2)} km`;
-    if (v >= 100) return `${Math.round(v)} m`;
-    return `${v.toFixed(1)} m`;
+  function fmtClock(sec) {
+    const s = Math.max(0, Number(sec) || 0);
+    const m = Math.floor(s / 60);
+    const rem = s - m * 60;
+    const whole = Math.floor(rem);
+    const tenth = Math.min(9, Math.floor((rem - whole) * 10));
+    return `${m}:${String(whole).padStart(2, "0")}.${tenth}`;
+  }
+
+  function fmtElapsed(ms) {
+    const s = Math.floor(ms / 1000);
+    return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+  }
+
+  function fmtSigned(v, d = 1, unit = "") {
+    if (!isNum(v)) return "—";
+    const n = Number(v);
+    const r = Number(Math.abs(n).toFixed(d));
+    const sign = r === 0 ? "" : n > 0 ? "+" : "−";
+    return `${sign}${Math.abs(n).toFixed(d)}${unit}`;
+  }
+
+  function fmtLatLon(lat, lon) {
+    if (!isNum(lat) || !isNum(lon)) return "—";
+    const la = Number(lat);
+    const lo = Number(lon);
+    return `${Math.abs(la).toFixed(5)}° ${la >= 0 ? "N" : "S"}  ${Math.abs(lo).toFixed(5)}° ${lo >= 0 ? "E" : "W"}`;
+  }
+
+  function fmtHeading(deg) {
+    if (!isNum(deg)) return "";
+    const d = ((Number(deg) % 360) + 360) % 360;
+    const card = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][Math.round(d / 45) % 8];
+    return `${String(Math.round(d) % 360).padStart(3, "0")}° ${card}`;
+  }
+
+  function fmtDist(m) {
+    return m >= 1000 ? `${+(m / 1000).toFixed(2)} km` : `${+m.toFixed(m < 1 ? 2 : 0)} m`;
   }
 
   function escapeHtml(str) {
@@ -190,1900 +483,3058 @@
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
-  function emptyFeatureCollection() {
-    return { type: "FeatureCollection", features: [] };
+  const safeShardId = (id) => String(id || "").replace(/[^a-zA-Z0-9_-]+/g, "_");
+
+  function svgIcon(name) {
+    return `<svg class="ico ico-14" aria-hidden="true"><use href="#${name}"></use></svg>`;
   }
 
-  function showNotice(el, message, type = "info") {
+  // ------------------------------------------------------------------------
+  // UI primitives
+  // ------------------------------------------------------------------------
+  function showNotice(el, message, kind = "info") {
     if (!el) return;
+    el.classList.remove("n-info", "n-ok", "n-warn", "n-error");
     if (!message) {
-      el.classList.add("hidden");
       el.textContent = "";
-      el.classList.remove("notice-error", "notice-info");
+      el.classList.add("hidden");
       return;
     }
     el.textContent = message;
-    el.classList.remove("hidden", "notice-error", "notice-info");
-    el.classList.add(type === "error" ? "notice-error" : "notice-info");
+    el.classList.add(`n-${kind}`);
+    el.classList.remove("hidden");
   }
 
-  function setMapBusy(busy, text = "SOLVING ROAD GRAPH…") {
+  function setStateClass(el, cls) {
+    if (!el) return;
+    STATE_CLASSES.forEach((c) => el.classList.remove(c));
+    el.classList.add(cls);
+  }
+
+  function setValueClass(el, cls) {
+    el.classList.remove("v-good", "v-warn", "v-bad", "v-dim");
+    if (cls) el.classList.add(cls);
+  }
+
+  function setSeg(group, attr, value) {
+    group.querySelectorAll(".seg-btn").forEach((b) => {
+      b.setAttribute("aria-pressed", String(b.dataset[attr] === String(value)));
+    });
+  }
+
+  function bindSeg(group, attr, onChange) {
+    group.addEventListener("click", (e) => {
+      const btn = e.target.closest(".seg-btn");
+      if (!btn || btn.disabled || !group.contains(btn)) return;
+      setSeg(group, attr, btn.dataset[attr]);
+      onChange(btn.dataset[attr]);
+    });
+  }
+
+  function setBusy(kind, text, btn) {
+    S.busy.kind = kind;
+    S.busy.t0 = performance.now();
+    S.busy.btn = btn || null;
+    if (btn) btn.classList.add("is-busy");
     dom.mapBusyText.textContent = text;
-    dom.mapBusyOverlay.classList.toggle("hidden", !busy);
+    dom.mapBusyElapsed.textContent = "00:00";
+    dom.mapBusy.classList.remove("hidden");
+    dom.mapBusyBox.classList.remove("hidden");
+    clearInterval(S.busy.timer);
+    S.busy.timer = setInterval(() => {
+      dom.mapBusyElapsed.textContent = fmtElapsed(performance.now() - S.busy.t0);
+    }, 500);
+    syncActionStates();
   }
 
-  function setButtonLoading(btn, textEl, isLoading, busyLabel, idleLabel) {
-    btn.classList.toggle("loading", isLoading);
-    btn.disabled = isLoading;
-    if (textEl) textEl.textContent = isLoading ? busyLabel : idleLabel;
+  function setBusyText(text) {
+    dom.mapBusyText.textContent = text;
   }
 
-  // --------------------------------------------------------------------------
-  // MapLibre GL JS v4 Initialization (100% Free OpenFreeMap Dark Vector Style)
-  // --------------------------------------------------------------------------
-  function initMap() {
-    const map = new maplibregl.Map({
-      container: "map",
-      style: "https://tiles.openfreemap.org/styles/dark",
-      center: [-9.1393, 38.7223],
-      zoom: 12.6,
-      pitch: 0,
-      antialias: true,
+  function clearBusy() {
+    clearInterval(S.busy.timer);
+    if (S.busy.btn) S.busy.btn.classList.remove("is-busy");
+    S.busy = { kind: null, t0: 0, timer: null, btn: null };
+    dom.mapBusy.classList.add("hidden");
+    dom.mapBusyBox.classList.add("hidden");
+    syncActionStates();
+  }
+
+  function syncActionStates() {
+    const busy = Boolean(S.busy.kind);
+    const hasMap = Boolean(S.activeMap);
+
+    dom.runVideoBtn.disabled = busy || !S.file || !hasMap;
+    dom.runVideoBtn.title = !hasMap ? "Load a map first" : !S.file ? "Select a video clip first" : "";
+    dom.runBenchBtn.disabled = busy || !hasMap;
+    dom.runBenchBtn.title = hasMap ? "" : "Load a map first";
+    dom.pruneBtn.disabled = busy;
+
+    document.querySelectorAll("[data-load]").forEach((b) => {
+      b.disabled = busy || b.dataset.blocked === "1";
     });
-
-    map.addControl(
-      new maplibregl.NavigationControl({ showCompass: true, visualizePitch: false }),
-      "bottom-left"
-    );
-
-    map.on("load", () => {
-      appState.mapReady = true;
-      setupMapSourcesAndLayers(map);
-      if (appState.activeMap) {
-        renderCityBounds(appState.activeMap, true);
-      }
-      if (appState.currentResult) {
-        renderFullMatchOnMap();
-      }
-    });
-
-    appState.map = map;
   }
 
-  function createVehicleArrowImage(fillColor, strokeColor) {
-    const size = 64;
-    const canvas = document.createElement("canvas");
-    canvas.width = size;
-    canvas.height = size;
-    const ctx = canvas.getContext("2d");
-    ctx.clearRect(0, 0, size, size);
-    ctx.save();
-    ctx.translate(size / 2, size / 2);
-    ctx.shadowColor = fillColor;
-    ctx.shadowBlur = 10;
-    ctx.beginPath();
-    ctx.moveTo(0, -22);
-    ctx.lineTo(15, 16);
-    ctx.lineTo(0, 8);
-    ctx.lineTo(-15, 16);
-    ctx.closePath();
-    ctx.fillStyle = fillColor;
-    ctx.fill();
-    ctx.lineWidth = 2.6;
-    ctx.strokeStyle = strokeColor;
-    ctx.stroke();
-    ctx.restore();
-    return ctx.getImageData(0, 0, size, size);
-  }
-
-  function setupMapSourcesAndLayers(map) {
-    if (!map.hasImage("vehicle-arrow-locked")) {
-      map.addImage("vehicle-arrow-locked", createVehicleArrowImage("#10b981", "#ecfdf5"), {
-        pixelRatio: 2,
-      });
+  // ------------------------------------------------------------------------
+  // API
+  // ------------------------------------------------------------------------
+  function formatDetail(detail) {
+    if (!detail) return "";
+    if (typeof detail === "string") return detail;
+    if (Array.isArray(detail)) {
+      return detail
+        .map((d) => {
+          if (d && typeof d === "object" && d.msg) {
+            const loc = Array.isArray(d.loc) ? d.loc.filter((x) => x !== "body").join(".") : "";
+            return loc ? `${loc}: ${d.msg}` : d.msg;
+          }
+          return String(d);
+        })
+        .join("; ");
     }
-    if (!map.hasImage("vehicle-arrow-converging")) {
-      map.addImage("vehicle-arrow-converging", createVehicleArrowImage("#f59e0b", "#fffbeb"), {
-        pixelRatio: 2,
-      });
-    }
-
-    // 1. Loaded OSM City Search Bounding Box
-    map.addSource("city-bbox", { type: "geojson", data: emptyFeatureCollection() });
-    map.addLayer({
-      id: "city-bbox-fill",
-      type: "fill",
-      source: "city-bbox",
-      paint: {
-        "fill-color": "#22d3ee",
-        "fill-opacity": 0.025,
-      },
-    });
-    map.addLayer({
-      id: "city-bbox-line",
-      type: "line",
-      source: "city-bbox",
-      paint: {
-        "line-color": "#22d3ee",
-        "line-opacity": 0.32,
-        "line-width": 1.3,
-        "line-dasharray": [4, 4],
-      },
-    });
-
-    // 2. Alternate Ranked Candidates (#2 - #5)
-    map.addSource("alt-routes", { type: "geojson", data: emptyFeatureCollection() });
-    map.addLayer({
-      id: "alt-routes-line",
-      type: "line",
-      source: "alt-routes",
-      layout: { "line-cap": "round", "line-join": "round" },
-      paint: {
-        "line-color": "#818cf8",
-        "line-width": 3,
-        "line-opacity": 0.42,
-      },
-    });
-
-    // 3. Ground Truth Route (Dashed Amber)
-    map.addSource("gt-route", { type: "geojson", data: emptyFeatureCollection() });
-    map.addLayer({
-      id: "gt-route-glow",
-      type: "line",
-      source: "gt-route",
-      layout: { "line-cap": "round", "line-join": "round" },
-      paint: {
-        "line-color": "#f59e0b",
-        "line-width": 8,
-        "line-opacity": 0.2,
-        "line-blur": 4,
-      },
-    });
-    map.addLayer({
-      id: "gt-route-line",
-      type: "line",
-      source: "gt-route",
-      layout: { "line-cap": "butt", "line-join": "round" },
-      paint: {
-        "line-color": "#f59e0b",
-        "line-width": 3.4,
-        "line-opacity": 0.95,
-        "line-dasharray": [2.2, 1.6],
-      },
-    });
-
-    // 4. Selected / Winning Candidate Route (Glowing Neon Emerald)
-    map.addSource("winner-route", { type: "geojson", data: emptyFeatureCollection() });
-    map.addLayer({
-      id: "winner-route-bloom",
-      type: "line",
-      source: "winner-route",
-      layout: { "line-cap": "round", "line-join": "round" },
-      paint: {
-        "line-color": "#10b981",
-        "line-width": 13,
-        "line-opacity": 0.28,
-        "line-blur": 7,
-      },
-    });
-    map.addLayer({
-      id: "winner-route-core",
-      type: "line",
-      source: "winner-route",
-      layout: { "line-cap": "round", "line-join": "round" },
-      paint: {
-        "line-color": "#10b981",
-        "line-width": 4.2,
-        "line-opacity": 0.96,
-      },
-    });
-    map.addLayer({
-      id: "winner-route-highlight",
-      type: "line",
-      source: "winner-route",
-      layout: { "line-cap": "round", "line-join": "round" },
-      paint: {
-        "line-color": "#a7f3d0",
-        "line-width": 1.3,
-        "line-opacity": 0.85,
-      },
-    });
-
-    // 5. Particle Cloud (Glowing Cyan Blips)
-    map.addSource("particles", { type: "geojson", data: emptyFeatureCollection() });
-    map.addLayer({
-      id: "particles-halo",
-      type: "circle",
-      source: "particles",
-      paint: {
-        "circle-radius": ["interpolate", ["linear"], ["zoom"], 10, 5.5, 14, 9.5, 17, 13],
-        "circle-color": "#22d3ee",
-        "circle-opacity": 0.24,
-        "circle-blur": 0.85,
-      },
-    });
-    map.addLayer({
-      id: "particles-core",
-      type: "circle",
-      source: "particles",
-      paint: {
-        "circle-radius": ["interpolate", ["linear"], ["zoom"], 10, 2.0, 14, 3.2, 17, 4.5],
-        "circle-color": "#67e8f9",
-        "circle-opacity": 0.92,
-        "circle-stroke-width": 0.6,
-        "circle-stroke-color": "#ecfeff",
-      },
-    });
-
-    // 6. Route Start & End Beacons
-    map.addSource("route-markers", { type: "geojson", data: emptyFeatureCollection() });
-    map.addLayer({
-      id: "route-markers-halo",
-      type: "circle",
-      source: "route-markers",
-      paint: {
-        "circle-radius": 13,
-        "circle-color": [
-          "match",
-          ["get", "kind"],
-          "end",
-          "#10b981",
-          "gt_end",
-          "#f59e0b",
-          "#22d3ee",
-        ],
-        "circle-opacity": 0.28,
-        "circle-blur": 0.5,
-      },
-    });
-    map.addLayer({
-      id: "route-markers-dot",
-      type: "circle",
-      source: "route-markers",
-      paint: {
-        "circle-radius": 5.5,
-        "circle-color": [
-          "match",
-          ["get", "kind"],
-          "end",
-          "#10b981",
-          "gt_end",
-          "#f59e0b",
-          "#22d3ee",
-        ],
-        "circle-stroke-width": 2,
-        "circle-stroke-color": "#070b12",
-      },
-    });
-
-    // 7. Progressive Traveled Trail (illuminates behind the live pinpointed vehicle)
-    map.addSource("winner-progress", { type: "geojson", data: emptyFeatureCollection() });
-    map.addLayer({
-      id: "winner-progress-glow",
-      type: "line",
-      source: "winner-progress",
-      layout: { "line-cap": "round", "line-join": "round" },
-      paint: {
-        "line-color": "#34d399",
-        "line-width": 12,
-        "line-opacity": 0.34,
-        "line-blur": 6,
-      },
-    });
-    map.addLayer({
-      id: "winner-progress-core",
-      type: "line",
-      source: "winner-progress",
-      layout: { "line-cap": "round", "line-join": "round" },
-      paint: {
-        "line-color": "#34d399",
-        "line-width": 4.8,
-        "line-opacity": 0.98,
-      },
-    });
-
-    // 8. Live Per-Second Confident Vehicle Pinpoint Beacon (Pulsing Ring + Heading Arrow)
-    map.addSource("live-pinpoint", { type: "geojson", data: emptyFeatureCollection() });
-    map.addLayer({
-      id: "live-pinpoint-pulse",
-      type: "circle",
-      source: "live-pinpoint",
-      paint: {
-        "circle-radius": 20,
-        "circle-color": [
-          "match",
-          ["get", "state"],
-          "locked",
-          "#10b981",
-          "#f59e0b",
-        ],
-        "circle-opacity": 0.28,
-        "circle-stroke-width": 1.6,
-        "circle-stroke-color": [
-          "match",
-          ["get", "state"],
-          "locked",
-          "#6ee7b7",
-          "#fde68a",
-        ],
-        "circle-stroke-opacity": 0.72,
-      },
-    });
-    map.addLayer({
-      id: "live-pinpoint-arrow",
-      type: "symbol",
-      source: "live-pinpoint",
-      layout: {
-        "icon-image": [
-          "match",
-          ["get", "state"],
-          "locked",
-          "vehicle-arrow-locked",
-          "vehicle-arrow-converging",
-        ],
-        "icon-size": 0.88,
-        "icon-rotate": ["get", "heading"],
-        "icon-rotation-alignment": "map",
-        "icon-allow-overlap": true,
-        "icon-ignore-placement": true,
-      },
-    });
-  }
-
-  function renderCityBounds(summary, shouldFit = true) {
-    if (!appState.mapReady || !summary || !summary.bbox) return;
-    const [south, west, north, east] = summary.bbox;
-    const bboxPoly = {
-      type: "FeatureCollection",
-      features: [
-        {
-          type: "Feature",
-          geometry: {
-            type: "Polygon",
-            coordinates: [
-              [
-                [west, south],
-                [east, south],
-                [east, north],
-                [west, north],
-                [west, south],
-              ],
-            ],
-          },
-          properties: { name: summary.name },
-        },
-      ],
-    };
-    const src = appState.map.getSource("city-bbox");
-    if (src) src.setData(bboxPoly);
-
-    if (shouldFit) {
-      appState.map.fitBounds(
-        [
-          [west, south],
-          [east, north],
-        ],
-        { padding: { top: 44, bottom: 96, left: 44, right: 330 }, duration: 900, maxZoom: 14.2 }
-      );
-    }
-  }
-
-  function clearMatchLayers() {
-    if (!appState.mapReady) return;
-    for (const id of [
-      "alt-routes",
-      "gt-route",
-      "winner-route",
-      "winner-progress",
-      "particles",
-      "route-markers",
-      "live-pinpoint",
-    ]) {
-      const src = appState.map.getSource(id);
-      if (src) src.setData(emptyFeatureCollection());
-    }
-  }
-
-  function applyLayerVisibility() {
-    if (!appState.mapReady) return;
-    const m = appState.map;
-    const setVis = (ids, visible) => {
-      const v = visible ? "visible" : "none";
-      for (const id of ids) {
-        if (m.getLayer(id)) m.setLayoutProperty(id, "visibility", v);
-      }
-    };
-    setVis(["particles-halo", "particles-core"], dom.toggleParticles.checked);
-    setVis(
-      ["live-pinpoint-pulse", "live-pinpoint-arrow", "winner-progress-glow", "winner-progress-core"],
-      dom.togglePinpoint.checked
-    );
-    setVis(["alt-routes-line"], dom.toggleAltRoutes.checked);
-    setVis(
-      ["gt-route-glow", "gt-route-line"],
-      Boolean(appState.currentResult?.ground_truth) && dom.toggleGroundTruth.checked
-    );
-  }
-
-  function fitCoords(coords, extraPaddingRight = 335) {
-    if (!appState.mapReady || !coords || coords.length < 2) return;
-    let minLon = Infinity;
-    let maxLon = -Infinity;
-    let minLat = Infinity;
-    let maxLat = -Infinity;
-    for (const pt of coords) {
-      if (pt[0] < minLon) minLon = pt[0];
-      if (pt[0] > maxLon) maxLon = pt[0];
-      if (pt[1] < minLat) minLat = pt[1];
-      if (pt[1] > maxLat) maxLat = pt[1];
-    }
-    if (!Number.isFinite(minLon)) return;
-    appState.map.fitBounds(
-      [
-        [minLon, minLat],
-        [maxLon, maxLat],
-      ],
-      {
-        padding: { top: 68, bottom: 112, left: 68, right: extraPaddingRight },
-        duration: 850,
-        maxZoom: 16.2,
-      }
-    );
-  }
-
-  // --------------------------------------------------------------------------
-  // API Helpers & Initial Bootstrap
-  // --------------------------------------------------------------------------
-  async function apiJson(url, options = {}) {
-    const resp = await fetch(url, options);
-    const text = await resp.text();
-    let data = {};
     try {
-      data = text ? JSON.parse(text) : {};
+      return JSON.stringify(detail);
     } catch {
-      data = { detail: text || `HTTP ${resp.status}` };
+      return String(detail);
     }
+  }
+
+  function parseBody(text) {
+    if (!text) return {};
+    try {
+      return JSON.parse(text);
+    } catch {
+      return { detail: text.slice(0, 400) };
+    }
+  }
+
+  async function api(url, options = {}) {
+    const resp = await fetch(url, options);
+    const data = parseBody(await resp.text());
     if (!resp.ok) {
-      throw new Error(data.detail || `Request failed (${resp.status})`);
+      const err = new Error(formatDetail(data.detail) || `Request failed (HTTP ${resp.status})`);
+      err.status = resp.status;
+      throw err;
     }
     return data;
   }
 
-  async function bootstrapStatus() {
-    try {
-      const status = await apiJson("/api/status");
-      if (status.chip) {
-        dom.chipLabel.textContent = status.chip;
-      }
-      if (Array.isArray(status.fov_presets) && status.fov_presets.length > 0) {
-        populateFovPresets(status.fov_presets);
-      }
-      appState.cachedMaps = status.cached_maps || [];
-      updateCachedMapIndicators();
-
-      if (status.map_summary) {
-        setActiveMapSummary(status.map_summary, true);
-      } else {
-        dom.activeCityName.textContent = "No map loaded";
-        dom.activeCityMeta.textContent = "Select a city to load";
-      }
-    } catch (err) {
-      dom.activeCityName.textContent = "Server offline";
-      dom.activeCityMeta.textContent = err.message;
-    }
-  }
-
-  function populateFovPresets(presets) {
-    dom.fovSelect.innerHTML = "";
-    for (const item of presets) {
-      const opt = document.createElement("option");
-      if (typeof item === "string") {
-        opt.value = item;
-        opt.textContent = item;
-      } else {
-        opt.value = item.id ?? "auto";
-        opt.textContent = item.label ?? item.id ?? "Auto";
-      }
-      dom.fovSelect.appendChild(opt);
-    }
-  }
-
-  function setActiveMapSummary(summary, fitMap = true) {
-    appState.activeMap = summary;
-    dom.activeCityName.textContent = summary.name;
-    dom.activeCityMeta.textContent = `${summary.total_road_km} km · ${summary.num_edges.toLocaleString()} edges · ${summary.radius_km} km`;
-    dom.roundaboutHint.textContent =
-      summary.roundabout_edges > 0
-        ? `${summary.roundabout_edges} rb edges`
-        : "none in area";
-    dom.cityQueryInput.value = "";
-    dom.radiusSlider.value = String(Math.min(6, Math.max(1.5, summary.radius_km || 3)));
-    dom.radiusValue.textContent = `${Number(dom.radiusSlider.value).toFixed(1)} km`;
-
-    updateCachedMapIndicators();
-    renderCityBounds(summary, fitMap);
-  }
-
-  function updateCachedMapIndicators() {
-    dom.cachedCountBadge.textContent = `${appState.cachedMaps.length} CACHED`;
-    const activeNameLower = (appState.activeMap?.name || "").toLowerCase();
-    const cachedNamesLower = appState.cachedMaps.map((m) => (m.name || "").toLowerCase());
-
-    dom.quickCityPills.querySelectorAll(".city-pill").forEach((pill) => {
-      const city = (pill.dataset.city || "").toLowerCase();
-      const normalized = city.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-      const isActive =
-        activeNameLower.includes(city) ||
-        activeNameLower.normalize("NFD").replace(/[\u0300-\u036f]/g, "").includes(normalized);
-      const isCached = cachedNamesLower.some(
-        (n) =>
-          n.includes(city) ||
-          n.normalize("NFD").replace(/[\u0300-\u036f]/g, "").includes(normalized)
-      );
-      pill.classList.toggle("active", isActive);
-      pill.classList.toggle("cached", isCached);
+  function postJson(url, body) {
+    return api(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
     });
   }
 
-  // --------------------------------------------------------------------------
-  // Map Loading
-  // --------------------------------------------------------------------------
-  async function loadCityMap(query, radiusKm) {
-    const clean = (query || "").trim();
-    if (!clean) return;
-    showNotice(dom.mapNotice, `Loading OSM road graph for "${clean}" (${radiusKm.toFixed(1)} km)…`, "info");
-    setButtonLoading(dom.loadMapBtn, dom.loadMapBtnText, true, "Loading", "Load");
-    setMapBusy(true, `FETCHING OSM ROADS: ${clean.toUpperCase()}…`);
-
-    try {
-      const data = await apiJson("/api/map/load", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ query: clean, radius_km: radiusKm }),
+  function uploadForm(url, formData, onProgress) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", url);
+      xhr.upload.addEventListener("progress", (e) => {
+        if (e.lengthComputable) onProgress(e.loaded / Math.max(e.total, 1), false);
       });
-      if (Array.isArray(data.cached_maps)) {
-        appState.cachedMaps = data.cached_maps;
+      xhr.upload.addEventListener("load", () => onProgress(1, true));
+      xhr.addEventListener("load", () => {
+        const data = parseBody(xhr.responseText);
+        if (xhr.status >= 200 && xhr.status < 300) resolve(data);
+        else reject(new Error(formatDetail(data.detail) || `Request failed (HTTP ${xhr.status})`));
+      });
+      xhr.addEventListener("error", () => reject(new Error("Network error during upload.")));
+      xhr.addEventListener("abort", () => reject(new Error("Upload aborted.")));
+      xhr.send(formData);
+    });
+  }
+
+  // ------------------------------------------------------------------------
+  // Status, host, capabilities, inventory
+  // ------------------------------------------------------------------------
+  function setConn(ok, message) {
+    dom.serverDot.classList.toggle("ok", ok);
+    dom.serverDot.classList.toggle("err", !ok);
+    dom.serverDot.title = ok ? "API reachable" : `API unreachable: ${message || ""}`;
+  }
+
+  async function refreshStatus(opts = {}) {
+    try {
+      const st = await api("/api/status");
+      clearTimeout(S.statusRetryTimer);
+      setConn(true);
+      applySystem(st);
+      applyCapabilities(st);
+      applyInventory(st);
+      if (st.map_summary) {
+        const changed = !S.activeMap || S.activeMap.cache_key !== st.map_summary.cache_key;
+        setActiveMap(st.map_summary);
+        if (changed && opts.fit) fitActiveMap(false);
+      } else if (!S.activeMap) {
+        setActiveMap(null);
+        if (opts.fit) worldView(false);
       }
-      const summary = data.map_summary || data;
-      // Clear previous match overlays from the old city
-      stopPlayback();
-      appState.currentResult = null;
-      clearMatchLayers();
-      resetTelemetryToStandby();
-      setActiveMapSummary(summary, true);
-      showNotice(dom.mapNotice, "");
+      return st;
     } catch (err) {
-      showNotice(dom.mapNotice, err.message, "error");
-    } finally {
-      setButtonLoading(dom.loadMapBtn, dom.loadMapBtnText, false, "Loading", "Load");
-      setMapBusy(false);
+      setConn(false, err.message);
+      if (!S.activeMap) {
+        dom.activeMapName.textContent = "API unreachable";
+        dom.activeMapSource.textContent = "—";
+        dom.activeMapMeta.textContent = "retrying";
+      }
+      clearTimeout(S.statusRetryTimer);
+      S.statusRetryTimer = setTimeout(() => refreshStatus(opts), 6000);
+      return null;
     }
   }
 
-  // --------------------------------------------------------------------------
-  // Stress Test & Video Geolocation Execution
-  // --------------------------------------------------------------------------
-  async function runStressTest() {
-    showNotice(dom.stressNotice, "");
-    setButtonLoading(dom.runStressBtn, dom.runStressBtnText, true, "Solving…", "Run Hidden Route Test");
-    setMapBusy(true, "RUNNING TURN-ANCHORED BEAM SEARCH…");
+  function applySystem(st) {
+    const sys = st.system || {};
+    dom.brandVersion.textContent = st.version ? `v${st.version}` : "v—";
+    const chip = sys.chip || st.chip || "Unknown host";
+    dom.sysChip.textContent = chip;
+    dom.sysChip.title = [
+      sys.cpu ? `CPU  ${sys.cpu}` : "",
+      sys.gpu ? `GPU  ${sys.gpu}` : "GPU  none reported",
+      sys.os ? `OS   ${sys.os} ${sys.arch || ""}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+    dom.sysCores.textContent = isNum(sys.cores) ? `${sys.cores} cores` : "— cores";
+  }
 
-    try {
-      const payload = {
-        scale_error: Number(dom.scaleErrorSlider.value),
-        yaw_noise_deg: Number(dom.yawNoiseSlider.value),
-        min_turns: Number(dom.minTurnsSlider.value),
-        prefer_roundabout: Boolean(dom.preferRoundaboutCheck.checked),
-      };
-      const result = await apiJson("/api/stress-test", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
+  function setCap(el, on, name, onText, offText) {
+    el.textContent = `${name} ${on ? onText : offText}`;
+    el.classList.toggle("on", on);
+    el.classList.toggle("off", !on);
+  }
 
-      if (result.map_summary && (!appState.activeMap || appState.activeMap.cache_key !== result.map_summary.cache_key)) {
-        setActiveMapSummary(result.map_summary, false);
+  function applyCapabilities(st) {
+    S.depthReady = Boolean(st.depth_gpu_ready);
+    S.rustReady = Boolean(st.rust_compiler_ready);
+    setCap(dom.capDepth, S.depthReady, "DEPTH", "READY", "N/A");
+    setCap(dom.capRust, S.rustReady, "COMPILER", "READY", "MISSING");
+
+    if (!S.fovPopulated && Array.isArray(st.fov_presets) && st.fov_presets.length) {
+      populateFov(st.fov_presets);
+      S.fovPopulated = true;
+    }
+    applyModeOptions(st.inference_modes);
+    applyEstimatorOptions(st.speed_estimators);
+    dom.depthNote.classList.toggle("hidden", S.depthReady);
+  }
+
+  function populateFov(presets) {
+    const prev = dom.fovSelect.value || "auto";
+    dom.fovSelect.replaceChildren();
+    presets.forEach((p) => {
+      const opt = document.createElement("option");
+      if (typeof p === "string") {
+        opt.value = p;
+        opt.textContent = p;
+      } else {
+        opt.value = String(p.id);
+        opt.textContent = p.label || String(p.id);
+        if (isNum(p.hfov_deg)) opt.dataset.hfov = String(p.hfov_deg);
       }
-      ingestMatchResult(result);
-    } catch (err) {
-      showNotice(dom.stressNotice, err.message, "error");
-    } finally {
-      setButtonLoading(dom.runStressBtn, dom.runStressBtnText, false, "Solving…", "Run Hidden Route Test");
-      setMapBusy(false);
+      dom.fovSelect.appendChild(opt);
+    });
+    if ([...dom.fovSelect.options].some((o) => o.value === prev)) dom.fovSelect.value = prev;
+  }
+
+  function applyModeOptions(modes) {
+    if (!Array.isArray(modes) || !modes.length) return;
+    [...dom.inferenceModeSelect.options].forEach((o) => {
+      const ok = modes.includes(o.value);
+      o.disabled = !ok;
+      o.hidden = !ok;
+    });
+    if (dom.inferenceModeSelect.selectedOptions[0]?.disabled) {
+      dom.inferenceModeSelect.value = modes.includes("offline") ? "offline" : modes[0];
+    }
+    dom.benchModeGroup.querySelectorAll(".seg-btn").forEach((b) => {
+      b.disabled = !modes.includes(b.dataset.mode);
+    });
+  }
+
+  function applyEstimatorOptions(list) {
+    const avail = Array.isArray(list) && list.length ? list : Object.keys(ESTIMATOR_LABEL);
+    [...dom.speedEstimatorSelect.options].forEach((o) => {
+      const needsGpu = o.value !== "ground_plane";
+      const ok = avail.includes(o.value) && (!needsGpu || S.depthReady);
+      o.disabled = !ok;
+      o.textContent = (ESTIMATOR_LABEL[o.value] || o.value) + (needsGpu && !S.depthReady ? " — GPU required" : "");
+    });
+    if (dom.speedEstimatorSelect.selectedOptions[0]?.disabled) {
+      dom.speedEstimatorSelect.value = "ground_plane";
     }
   }
 
-  async function runVideoGeolocation() {
-    if (!appState.selectedVideoFile) {
-      showNotice(dom.videoNotice, "Please drop or select a video file first.", "error");
+  function applyInventory(src) {
+    if (!src) return;
+    if (Array.isArray(src.cached_maps)) S.cachedMaps = src.cached_maps;
+    if (Array.isArray(src.compiled_shards)) S.shards = src.compiled_shards;
+    if (src.storage) S.storage = src.storage;
+    renderInstalled();
+    renderStorage();
+    if (S.clue.last) renderClueResults(S.clue.last, false);
+  }
+
+  function setActiveMap(summary) {
+    S.activeMap = summary || null;
+    if (!summary) {
+      dom.activeMapName.textContent = "No map loaded";
+      dom.activeMapSource.textContent = "—";
+      dom.activeMapMeta.textContent = "resolve a clue to load a region";
+      dom.roundaboutAvail.textContent = "—";
+    } else {
+      const kind = SOURCE_KIND_LABEL[summary.source_kind] || String(summary.source_kind || "MAP").toUpperCase();
+      dom.activeMapName.textContent = summary.name || summary.cache_key || "Unnamed map";
+      dom.activeMapName.title = `${summary.name || ""}\n${summary.cache_key || ""}`;
+      dom.activeMapSource.textContent = kind;
+      const parts = [`${fmtInt(summary.num_edges)} edges`, `${fmtFixed(summary.total_road_km, 0)} km road`];
+      if (summary.source_kind !== "pbf_shard" && isNum(summary.radius_km)) parts.push(`r ${fmtFixed(summary.radius_km, 1)} km`);
+      dom.activeMapMeta.textContent = parts.join(" · ");
+      const rb = Number(summary.roundabout_edges) || 0;
+      dom.roundaboutAvail.textContent = rb > 0 ? `${fmtInt(rb)} RB edges` : "none on map";
+    }
+    renderArea();
+    renderInstalled();
+    if (S.clue.last) renderClueResults(S.clue.last, false);
+    syncActionStates();
+  }
+
+  // ------------------------------------------------------------------------
+  // Installed maps & storage
+  // ------------------------------------------------------------------------
+  function installedItems() {
+    const shards = S.shards.map((s) => ({
+      kind: "SHARD",
+      key: `shard_${s.shard_id}`,
+      query: s.shard_id,
+      mode: "region_shard",
+      name: s.name || s.shard_id,
+      meta: `${fmtInt(s.num_edges)} e · ${fmtMB(s.size_mb)} MB`,
+      radius: 3,
+      title: `${s.name || s.shard_id}\n${fmtInt(s.num_edges)} edges · ${fmtFixed(s.total_road_km, 0)} km road · ${fmtMB(s.size_mb)} MB`,
+    }));
+    const maps = S.cachedMaps.map((m) => ({
+      kind: "CITY",
+      key: m.cache_key,
+      query: m.cache_key,
+      mode: "cached",
+      name: m.name || m.cache_key,
+      meta: `r ${fmtFixed(m.radius_km, 1)} km · ${fmtMB(m.size_mb)} MB`,
+      radius: clamp(Number(m.radius_km) || 3, 0.5, 20),
+      title: `${m.name || m.cache_key}\n${fmtInt(m.num_edges)} edges · r ${fmtFixed(m.radius_km, 1)} km · ${fmtMB(m.size_mb)} MB`,
+    }));
+    return [...shards, ...maps];
+  }
+
+  function renderInstalled() {
+    const items = installedItems();
+    const activeKey = S.activeMap?.cache_key || "";
+    dom.installedCount.textContent = String(items.length);
+    const nodes = items.map((it) => {
+      const li = document.createElement("li");
+      const btn = document.createElement("button");
+      const active = it.key === activeKey;
+      btn.type = "button";
+      btn.className = `inst-item${active ? " active" : ""}`;
+      btn.dataset.load = "installed";
+      btn.title = active ? `${it.title}\nActive — click to frame` : `${it.title}\nSwitch (no download)`;
+      if (active) btn.setAttribute("aria-current", "true");
+      btn.innerHTML =
+        `<span class="inst-kind mono">${it.kind}</span>` +
+        `<span class="inst-name">${escapeHtml(it.name)}</span>` +
+        `<span class="inst-meta mono">${escapeHtml(it.meta)}</span>`;
+      btn.addEventListener("click", () => {
+        if (active) {
+          fitActiveMap(true);
+          return;
+        }
+        loadMap(
+          { query: it.query, mode: it.mode, radius_km: it.radius },
+          { label: it.name, kind: "installed", btn, noticeEl: dom.storageNotice }
+        );
+      });
+      li.appendChild(btn);
+      return li;
+    });
+    dom.installedList.replaceChildren(...nodes);
+    syncActionStates();
+  }
+
+  function renderStorage() {
+    const st = S.storage;
+    if (!st) return;
+    const budget = Math.max(1, Number(st.budget_mb) || 2048);
+    const pct = (v) => `${clamp(((Number(v) || 0) / budget) * 100, 0, 100).toFixed(2)}%`;
+    dom.storageBarMaps.style.width = pct(st.maps_mb);
+    dom.storageBarShards.style.width = pct(st.shards_mb);
+    dom.storageBarJobs.style.width = pct(st.jobs_mb);
+    dom.storageUsed.textContent = fmtMB(st.total_mb);
+    dom.storageBudget.textContent = fmtInt(budget);
+    const usage = Number(st.usage_pct) || 0;
+    const fig = dom.storageUsed.parentElement;
+    fig.classList.toggle("warn", usage >= 80 && usage < 100);
+    fig.classList.toggle("bad", usage >= 100);
+    dom.storageMeter.setAttribute("aria-valuenow", String(usage));
+    dom.storageMeter.title = `${fmtPct(usage)} of ${fmtInt(budget)} MB budget`;
+    dom.storageBreakdown.textContent = `maps ${fmtMB(st.maps_mb)} · shards ${fmtMB(st.shards_mb)} · jobs ${fmtMB(st.jobs_mb)} MB`;
+  }
+
+  async function pruneCache() {
+    if (S.busy.kind) return;
+    const target = Number(dom.pruneTarget.value) || 1024;
+    const ok = window.confirm(
+      `Prune cache to at most ${target} MB?\n\nOldest job previews are removed first, then least-recently-used city extracts and shards. The active map is always kept.`
+    );
+    if (!ok) return;
+    setBusy("prune", `PRUNING CACHE TO ≤ ${target} MB`, dom.pruneBtn);
+    showNotice(dom.storageNotice, "");
+    try {
+      const data = await postJson("/api/storage/prune", { max_total_mb: target });
+      applyInventory(data);
+      const removed = Array.isArray(data.removed) ? data.removed : [];
+      const counts = { job: 0, map: 0, shard: 0 };
+      removed.forEach((r) => {
+        const k = String(r).split(":")[0];
+        if (k in counts) counts[k] += 1;
+      });
+      if (removed.length) {
+        showNotice(
+          dom.storageNotice,
+          `Removed ${removed.length}: ${counts.job} job preview(s), ${counts.map} city extract(s), ${counts.shard} shard(s). Cache now ${fmtMB(data.storage?.total_mb)} MB.`,
+          "ok"
+        );
+      } else {
+        showNotice(dom.storageNotice, `Nothing removed — cache is already within ${target} MB.`, "info");
+      }
+    } catch (err) {
+      showNotice(dom.storageNotice, `Prune failed: ${err.message}`, "error");
+    } finally {
+      clearBusy();
+    }
+  }
+
+  // ------------------------------------------------------------------------
+  // Geographic clues
+  // ------------------------------------------------------------------------
+  const currentRadius = () => Number(dom.radiusSlider.value) || 3;
+
+  function setClueStatus(text) {
+    dom.clueStatus.textContent = text;
+  }
+
+  function resetClueResults() {
+    S.clue.last = null;
+    dom.cityOptionGroup.classList.add("hidden");
+    dom.regionGroup.classList.add("hidden");
+    dom.cityOption.replaceChildren();
+    dom.regionList.replaceChildren();
+    dom.clueEmpty.textContent =
+      "Resolve a place name or coordinates to preview download footprints before anything is fetched.";
+    dom.clueEmpty.classList.remove("hidden");
+    setClueStatus("IDLE");
+  }
+
+  function scheduleClueSearch(delay = 650) {
+    clearTimeout(S.clue.timer);
+    const q = dom.clueInput.value.trim();
+    if (!q) {
+      if (S.clue.ctrl) S.clue.ctrl.abort();
+      resetClueResults();
       return;
     }
+    if (q.length < 3) return;
+    S.clue.timer = setTimeout(() => runClueSearch(q, { explicit: false }), delay);
+  }
 
-    const blurOn = Boolean(dom.privacyBlurToggle.checked);
+  async function runClueSearch(q, opts = {}) {
+    clearTimeout(S.clue.timer);
+    const query = String(q || "").trim();
+    if (!query) {
+      resetClueResults();
+      return;
+    }
+    if (S.clue.ctrl) S.clue.ctrl.abort();
+    const ctrl = new AbortController();
+    S.clue.ctrl = ctrl;
+    const seq = ++S.clue.seq;
+    setClueStatus("RESOLVING");
+    showNotice(dom.clueNotice, "");
+    const params = new URLSearchParams({
+      q: query,
+      driving_side: S.drivingSide,
+      radius_km: currentRadius().toFixed(1),
+    });
+    try {
+      const data = await api(`/api/clues/search?${params.toString()}`, { signal: ctrl.signal });
+      if (seq !== S.clue.seq) return;
+      S.clue.last = data;
+      const fly = opts.fly !== undefined ? opts.fly : Boolean(opts.explicit) || !S.result;
+      renderClueResults(data, fly);
+    } catch (err) {
+      if (err.name === "AbortError") return;
+      if (seq !== S.clue.seq) return;
+      setClueStatus("ERROR");
+      showNotice(dom.clueNotice, `Clue lookup failed: ${err.message}`, "error");
+    } finally {
+      if (S.clue.ctrl === ctrl) S.clue.ctrl = null;
+    }
+  }
+
+  function renderClueResults(data, allowFly) {
+    if (!data) return;
+    if (typeof data.rust_compiler_ready === "boolean" && data.rust_compiler_ready !== S.rustReady) {
+      S.rustReady = data.rust_compiler_ready;
+      setCap(dom.capRust, S.rustReady, "COMPILER", "READY", "MISSING");
+    }
+    const city = data.city_option || null;
+    const regions = Array.isArray(data.region_options) ? data.region_options : [];
+    const total = (city ? 1 : 0) + regions.length;
+
+    setClueStatus(total ? `${total} OPTION${total === 1 ? "" : "S"}` : "NO MATCH");
+    dom.clueEmpty.classList.toggle("hidden", total > 0);
+    if (!total) {
+      dom.clueEmpty.textContent = data.query
+        ? `No geocoder or catalog match for "${data.query}". Try a city name, an ISO country code, or "lat, lon".`
+        : "Resolve a place name or coordinates to preview download footprints before anything is fetched.";
+    }
+
+    // Local city extract
+    if (city) {
+      dom.cityOptionGroup.classList.remove("hidden");
+      const el = document.createElement("div");
+      el.className = "opt";
+      el.innerHTML =
+        `<span class="opt-name" title="${escapeHtml(city.display_name)}">${escapeHtml(city.display_name)}</span>` +
+        `<button type="button" class="btn btn-sm opt-action" data-load="city">${svgIcon("i-download")}<span>Load City</span></button>` +
+        `<span class="opt-sub mono">${fmtFixed(city.lat, 5)}, ${fmtFixed(city.lon, 5)} · r ${fmtFixed(city.radius_km, 1)} km</span>` +
+        `<span class="opt-foot mono"><span class="opt-size">~${fmtMB(city.est_download_mb)} MB</span><span>instant Overpass fetch</span></span>`;
+      const btn = el.querySelector("button");
+      btn.addEventListener("click", () =>
+        loadMap(
+          { query: city.query, mode: "city", radius_km: currentRadius() },
+          { label: city.display_name || city.query, kind: "city", btn, noticeEl: dom.clueNotice }
+        )
+      );
+      dom.cityOption.replaceChildren(el);
+      if (isNum(city.lat) && isNum(city.lon)) setPick(Number(city.lat), Number(city.lon), { fly: allowFly });
+    } else {
+      dom.cityOptionGroup.classList.add("hidden");
+      dom.cityOption.replaceChildren();
+    }
+
+    // Regional / country shards
+    if (regions.length) {
+      dom.regionGroup.classList.remove("hidden");
+      dom.regionCount.textContent = String(regions.length);
+      const activeKey = S.activeMap?.cache_key || "";
+      const nodes = regions.map((r) => {
+        const sid = safeShardId(r.id);
+        const shard = S.shards.find((s) => s.shard_id === sid);
+        const installed = Boolean(shard) || Boolean(r.installed);
+        const sizeMb = shard ? shard.size_mb : r.installed_size_mb;
+        const active = activeKey === `shard_${sid}`;
+        const overCap = !installed && isNum(r.est_download_mb) && Number(r.est_download_mb) > COMPILE_CAP_MB;
+        const noCompiler = !installed && !S.rustReady;
+        const blocked = !active && (overCap || noCompiler);
+
+        const tags = [];
+        if (r.driving_side === "RHT" || r.driving_side === "LHT") {
+          tags.push(`<span class="tag mono">${r.driving_side}</span>`);
+        }
+        if (active) tags.push('<span class="tag tag-active mono">ACTIVE</span>');
+        if (installed) {
+          tags.push(`<span class="tag tag-installed mono">INSTALLED</span><span class="opt-size">${fmtMB(sizeMb)} MB</span>`);
+        } else if (isNum(r.est_download_mb)) {
+          tags.push(
+            `<span class="opt-size">~${fmtMB(r.est_download_mb)} MB</span><span class="opt-arrow">download →</span>` +
+              `<span class="opt-size">~${fmtMB(r.est_compiled_mb)} MB</span><span>shard</span>`
+          );
+        } else {
+          tags.push("<span>size not probed</span>");
+        }
+        if (overCap) tags.push(`<span class="tag tag-bad mono">OVER ${COMPILE_CAP_MB} MB CAP</span>`);
+
+        let label = "Compile Shard";
+        let icon = "i-chip";
+        if (active) {
+          label = "Active";
+          icon = "i-check";
+        } else if (installed) {
+          label = "Load Shard";
+          icon = "i-download";
+        }
+        let title = installed ? "Load installed shard (no download)" : "Download Geofabrik extract, compile, delete raw PBF";
+        if (noCompiler) title = "Native shard compiler not built on host (driftgeist-compile)";
+        if (overCap) title = `Raw extract exceeds the ${COMPILE_CAP_MB} MB safety cap — narrow the clue`;
+        if (active) title = "Active map — click to frame";
+
+        const el = document.createElement("div");
+        el.className = "opt";
+        el.innerHTML =
+          `<span class="opt-name" title="${escapeHtml(r.name)}">${escapeHtml(r.name)}</span>` +
+          `<button type="button" class="btn btn-sm opt-action" data-load="region" data-blocked="${blocked ? "1" : "0"}" title="${escapeHtml(title)}">${svgIcon(icon)}<span>${label}</span></button>` +
+          `<span class="opt-sub mono">${escapeHtml(r.parent || "—")} / ${escapeHtml(r.id)}</span>` +
+          `<span class="opt-foot mono">${tags.join("")}</span>`;
+        const btn = el.querySelector("button");
+        btn.disabled = blocked || Boolean(S.busy.kind);
+        btn.addEventListener("click", () => {
+          if (active) {
+            fitActiveMap(true);
+            return;
+          }
+          loadMap(
+            { query: installed ? sid : r.id, mode: "region_shard", radius_km: currentRadius() },
+            { label: r.name, kind: installed ? "installed" : "compile", btn, noticeEl: dom.clueNotice }
+          );
+        });
+        return el;
+      });
+      dom.regionList.replaceChildren(...nodes);
+    } else {
+      dom.regionGroup.classList.add("hidden");
+      dom.regionList.replaceChildren();
+    }
+    syncActionStates();
+  }
+
+  async function loadMap(payload, meta) {
+    if (S.busy.kind) return;
+    const label = String(meta.label || payload.query);
+    const noticeEl = meta.noticeEl || dom.clueNotice;
+    const text =
+      meta.kind === "compile"
+        ? `DOWNLOADING + COMPILING SHARD · ${label}`
+        : meta.kind === "city"
+        ? `FETCHING OVERPASS EXTRACT · ${label}`
+        : `LOADING · ${label}`;
+    setBusy("map", text.toUpperCase(), meta.btn);
     showNotice(
-      dom.videoNotice,
-      blurOn
-        ? "Applying 35px privacy blur, extracting optical-flow odometry & solving OSM graph…"
-        : "Extracting monocular visual odometry & solving OSM road graph…",
+      noticeEl,
+      meta.kind === "compile"
+        ? "Downloading the Geofabrik extract and compiling a compact shard. The raw PBF is deleted after compilation. This can take several minutes; elapsed time is shown on the map."
+        : "",
       "info"
     );
-    setButtonLoading(dom.locateVideoBtn, dom.locateVideoBtnText, true, "Extracting & Solving…", "Locate Video on OSM");
-    setMapBusy(true, blurOn ? "BLURRING CLIP + EXTRACTING MOTION…" : "EXTRACTING VIDEO MOTION + SOLVING…");
-
     try {
-      const fd = new FormData();
-      fd.append("video", appState.selectedVideoFile);
-      fd.append("privacy_blur", String(blurOn));
-      fd.append("blur_ksize", "35");
-      fd.append("fov_preset", dom.fovSelect.value || "auto");
-      fd.append("max_duration_sec", dom.maxDurSelect.value || "90");
-
-      const result = await apiJson("/api/locate-video", {
-        method: "POST",
-        body: fd,
+      const data = await postJson("/api/map/load", {
+        query: payload.query,
+        radius_km: clamp(Number(payload.radius_km) || currentRadius(), 0.5, 20),
+        mode: payload.mode,
+        force_refresh: false,
       });
+      const summary = data.map_summary || data;
+      clearResult();
+      applyInventory(data);
+      setActiveMap(summary);
+      fitActiveMap(true);
+      showNotice(
+        noticeEl,
+        `Loaded ${summary.name} — ${fmtInt(summary.num_edges)} edges, ${fmtFixed(summary.total_road_km, 1)} km of road.`,
+        "ok"
+      );
+    } catch (err) {
+      showNotice(noticeEl, `Map load failed: ${err.message}`, "error");
+    } finally {
+      clearBusy();
+    }
+  }
 
-      if (result.map_summary && (!appState.activeMap || appState.activeMap.cache_key !== result.map_summary.cache_key)) {
-        setActiveMapSummary(result.map_summary, false);
-      }
+  // ------------------------------------------------------------------------
+  // Pick on map
+  // ------------------------------------------------------------------------
+  function setPickArmed(on) {
+    S.pickArmed = Boolean(on);
+    dom.pickOnMapBtn.setAttribute("aria-pressed", String(S.pickArmed));
+    dom.pickHint.classList.toggle("hidden", !S.pickArmed);
+    dom.mapEl.parentElement.classList.toggle("picking", S.pickArmed);
+    if (S.pickArmed && !dom.lyrPin.checked) {
+      dom.lyrPin.checked = true;
+      applyLayerVisibility();
+    }
+  }
+
+  function setPick(lat, lon, opts = {}) {
+    S.pick = { lat, lon };
+    renderPick();
+    if (opts.fly) fitPick();
+  }
+
+  function onMapClick(e) {
+    if (!S.pickArmed) return;
+    const ll = e.lngLat.wrap();
+    const lat = clamp(ll.lat, -85, 85);
+    const lon = ll.lng;
+    dom.clueInput.value = `${lat.toFixed(5)}, ${lon.toFixed(5)}`;
+    setPick(lat, lon, { fly: false });
+    runClueSearch(dom.clueInput.value, { explicit: true, fly: false });
+  }
+
+  // ------------------------------------------------------------------------
+  // Reference clips (/api/benchmarks/samples)
+  // ------------------------------------------------------------------------
+  async function loadRefClips() {
+    try {
+      const data = await api("/api/benchmarks/samples");
+      S.refClips = Array.isArray(data.samples) ? data.samples : [];
+    } catch {
+      S.refClips = [];
+    }
+    dom.refClipCount.textContent = String(S.refClips.length);
+    if (!S.refClips.length) {
+      dom.refClips.classList.add("hidden");
+      return;
+    }
+    dom.refClips.classList.remove("hidden");
+    const nodes = S.refClips.map((c) => {
+      const li = document.createElement("li");
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "ref-item";
+      const name = c.region || c.country || c.drive_id || c.video_file || "Clip";
+      const meta = [
+        isNum(c.duration_sec) ? `${fmtFixed(c.duration_sec, 0)} s` : null,
+        c.driving_side || null,
+        c.has_gt ? "GT" : "NO GT",
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      const desc = [c.drive_id || c.video_file, c.description || c.source].filter(Boolean).join(" — ");
+      btn.title = [c.video_file, c.source, c.license].filter(Boolean).join(" · ");
+      btn.innerHTML =
+        `<span class="ref-name">${escapeHtml(name)}</span>` +
+        `<span class="ref-meta mono">${escapeHtml(meta)}</span>` +
+        `<span class="ref-desc">${escapeHtml(desc)}</span>`;
+      btn.addEventListener("click", () => applyRefClip(c));
+      li.appendChild(btn);
+      return li;
+    });
+    dom.refClipList.replaceChildren(...nodes);
+  }
+
+  function applyRefClip(c) {
+    const start = Array.isArray(c.start_latlon) ? c.start_latlon : null;
+    if (start && isNum(start[0]) && isNum(start[1])) {
+      dom.clueInput.value = `${Number(start[0]).toFixed(5)}, ${Number(start[1]).toFixed(5)}`;
+    } else if (c.region) {
+      dom.clueInput.value = c.region;
+    }
+    if (c.driving_side === "RHT" || c.driving_side === "LHT") {
+      S.drivingSide = c.driving_side;
+      setSeg(dom.drivingSideGroup, "side", c.driving_side);
+    }
+    if (isNum(c.hfov_deg)) {
+      let best = null;
+      let bestErr = Infinity;
+      [...dom.fovSelect.options].forEach((o) => {
+        if (!isNum(o.dataset.hfov) || o.value === "auto") return;
+        const err = Math.abs(Number(o.dataset.hfov) - Number(c.hfov_deg));
+        if (err < bestErr) {
+          bestErr = err;
+          best = o.value;
+        }
+      });
+      if (best !== null && bestErr <= 8) dom.fovSelect.value = best;
+    }
+    if (isNum(c.duration_sec)) {
+      const opts = [...dom.maxDurationSelect.options].map((o) => Number(o.value));
+      const fit = opts.find((v) => v >= Number(c.duration_sec));
+      dom.maxDurationSelect.value = String(fit !== undefined ? fit : opts[opts.length - 1]);
+    }
+    runClueSearch(dom.clueInput.value, { explicit: true });
+    showNotice(
+      dom.videoNotice,
+      `Reference clip ${c.video_file || c.drive_id}: clue, driving side, FOV and duration set. Load the city extract, then select this file as input.`,
+      "info"
+    );
+  }
+
+  // ------------------------------------------------------------------------
+  // Video input
+  // ------------------------------------------------------------------------
+  function handleFile(file) {
+    if (!file) return;
+    const ext = (file.name.match(/\.[^.]+$/) || [""])[0].toLowerCase();
+    if (!VIDEO_EXTS.includes(ext)) {
+      showNotice(dom.videoNotice, `Unsupported file type "${ext || file.name}". Use .mp4, .mov, .webm or .mkv.`, "error");
+      return;
+    }
+    S.file = file;
+    dom.videoDropzone.classList.add("has-file");
+    dom.dropzoneTitle.textContent = file.name;
+    dom.dropzoneTitle.title = file.name;
+    dom.dropzoneMeta.textContent = `${fmtBytes(file.size)} · ready`;
+    dom.videoClearBtn.classList.remove("hidden");
+    showNotice(dom.videoNotice, "");
+    syncActionStates();
+  }
+
+  function clearFile() {
+    S.file = null;
+    dom.videoFileInput.value = "";
+    dom.videoDropzone.classList.remove("has-file");
+    dom.dropzoneTitle.textContent = "Drop a driving clip or click to browse";
+    dom.dropzoneTitle.title = "";
+    dom.dropzoneMeta.textContent = ".MP4 · .MOV · .WEBM · .MKV";
+    dom.videoClearBtn.classList.add("hidden");
+    syncActionStates();
+  }
+
+  function syncPrivacyUi() {
+    const on = dom.privacyToggle.checked;
+    dom.privacyRow.classList.toggle("off", !on);
+    dom.privacyState.textContent = on ? "FAIL-CLOSED" : "OFF";
+    dom.privacyWarn.classList.toggle("hidden", on);
+  }
+
+  async function runVideo() {
+    if (S.busy.kind) return;
+    if (!S.file) {
+      showNotice(dom.videoNotice, "Select a video clip first.", "error");
+      return;
+    }
+    if (!S.activeMap) {
+      showNotice(dom.videoNotice, "Load a map first — the clip is matched against the active road graph.", "error");
+      return;
+    }
+    const privacy = dom.privacyToggle.checked;
+    const fd = new FormData();
+    fd.append("video", S.file, S.file.name);
+    fd.append("privacy_blur", privacy ? "true" : "false");
+    fd.append("blur_ksize", "35");
+    fd.append("fov_preset", dom.fovSelect.value || "auto");
+    fd.append("max_duration_sec", dom.maxDurationSelect.value || "180");
+    fd.append("inference_mode", dom.inferenceModeSelect.value || "offline");
+    fd.append("speed_estimator", dom.speedEstimatorSelect.value || "ground_plane");
+    fd.append("driving_side_clue", S.drivingSide);
+
+    pause();
+    teardownVideo();
+    setBusy("video", "UPLOADING 0%", dom.runVideoBtn);
+    dom.runVideoLabel.textContent = "Uploading";
+    showNotice(
+      dom.videoNotice,
+      privacy
+        ? "Frames are blurred (35×35) before optical flow; the raw upload is deleted immediately after extraction."
+        : "Privacy blur is OFF — the unblurred clip will be served back for preview.",
+      privacy ? "info" : "warn"
+    );
+    try {
+      const res = await uploadForm("/api/locate-video", fd, (frac, done) => {
+        if (done) {
+          setBusyText(privacy ? "BLURRING · VISUAL ODOMETRY · MATCHING" : "VISUAL ODOMETRY · MATCHING");
+          dom.runVideoLabel.textContent = "Processing";
+        } else {
+          setBusyText(`UPLOADING ${Math.round(frac * 100)}%`);
+        }
+      });
       showNotice(dom.videoNotice, "");
-      ingestMatchResult(result);
+      ingestResult(res, "video");
+      refreshStatus();
     } catch (err) {
       showNotice(dom.videoNotice, err.message, "error");
     } finally {
-      setButtonLoading(dom.locateVideoBtn, dom.locateVideoBtnText, false, "Extracting & Solving…", "Locate Video on OSM");
-      dom.locateVideoBtn.disabled = !appState.selectedVideoFile;
-      setMapBusy(false);
+      clearBusy();
+      dom.runVideoLabel.textContent = "Locate Video";
     }
   }
 
-  // --------------------------------------------------------------------------
-  // Match Result Ingestion & UI Population
-  // --------------------------------------------------------------------------
-  function ingestMatchResult(result) {
-    stopPlayback();
-    appState.currentResult = result;
-    appState.selectedCandidateRank = result.candidates?.[0]?.rank ?? 1;
-    appState.lastRenderedSnapIdx = -1;
+  function setupVideo() {
+    const res = S.result;
+    if (!res || !res.video_url) {
+      teardownVideo();
+      return;
+    }
+    S.hasVideo = true;
+    dom.videoPreview.classList.remove("hidden");
+    dom.syncedVideo.src = res.video_url;
+    dom.syncedVideo.playbackRate = clamp(S.speed, 0.25, 16);
+    dom.videoTimestamp.textContent = fmtClock(0);
 
-    const motion = result.motion_summary || {};
-    const snaps = result.snapshots || [];
-    const lastSnapTime = snaps.length ? Number(snaps[snaps.length - 1].time_sec) : 0;
-    appState.durationSec = Math.max(Number(motion.duration_sec) || 0, lastSnapTime, 0.1);
-    appState.playbackTimeSec = 0;
+    const privacy = Boolean(res.privacy_blur);
+    const rawDeleted = Boolean(res.raw_deleted);
+    dom.videoPrivacyStamp.textContent = privacy
+      ? `PRIVACY BLURRED${rawDeleted ? " · RAW DELETED" : ""}`
+      : `UNBLURRED PREVIEW${rawDeleted ? " · RAW DELETED" : ""}`;
+    dom.videoPrivacyStamp.classList.toggle("unblurred", !privacy);
+    dom.videoPrivacyStamp.classList.remove("hidden");
 
-    // 1. Update Top Bar Status Pill & Solve Latency
-    updateLockPill(result.lock_status, result.top_confidence_pct);
-    const ms = result.pf_ms ?? result.total_ms;
-    dom.solveTimeBadge.textContent = ms !== undefined ? `${Math.round(ms)} ms` : "DONE";
+    const vm = res.vo_meta || {};
+    const v2 = res.vo_v2 || {};
+    const parts = [
+      res.filename || null,
+      isNum(vm.width) && isNum(vm.height) ? `${vm.width}×${vm.height}` : null,
+      isNum(vm.sample_fps) ? `${fmtFixed(vm.sample_fps, 1)} fps` : null,
+      isNum(vm.hfov_deg) ? `FOV ${fmtFixed(vm.hfov_deg, 0)}°` : null,
+      isNum(vm.n_frames) ? `${fmtInt(vm.n_frames)} fr` : null,
+      isNum(vm.process_ms) ? `VO ${fmtMs(vm.process_ms)}` : null,
+      v2.speed_estimator ? String(v2.speed_estimator).toUpperCase() : null,
+      v2.depth_used ? "DEPTH" : null,
+      v2.driving_side_hint ? `DS ${v2.driving_side_hint}` : null,
+      vm.roundabout_detected ? `RB ${vm.roundabout_spin || ""}`.trim() : null,
+      vm.tunnel_detected ? "TUNNEL" : null,
+      isNum(vm.stopped_pct) ? `${fmtFixed(vm.stopped_pct, 0)}% stopped` : null,
+      privacy && isNum(res.blur_ksize) ? `blur ${res.blur_ksize}×${res.blur_ksize}` : null,
+    ].filter(Boolean);
+    dom.videoMeta.textContent = parts.join(" · ") || "Synchronised preview";
+    dom.videoMeta.title = dom.videoMeta.textContent;
+  }
 
-    // 2. Update Stress Test Eval Card (if stress test mode)
-    if (result.eval && result.ground_truth) {
-      dom.stressEvalCard.classList.remove("hidden");
-      const top1Err = result.eval.top1_error_m;
-      const meanErr = result.eval.top1_mean_route_error_m;
-      const rank = result.eval.matched_rank;
-      const estScale = result.candidates?.[0]?.est_speed_scale;
-      const injScale = result.ground_truth.injected_scale_error;
+  function teardownVideo() {
+    S.hasVideo = false;
+    const v = dom.syncedVideo;
+    try {
+      v.pause();
+    } catch {
+      /* ignore */
+    }
+    if (v.getAttribute("src")) {
+      v.removeAttribute("src");
+      v.load();
+    }
+    dom.videoPreview.classList.add("hidden");
+    dom.videoPrivacyStamp.classList.add("hidden");
+  }
 
-      dom.evalTop1Err.textContent = formatMeters(top1Err);
-      dom.evalTop1Err.className = `eval-v mono ${errorColorClass(top1Err)}`;
+  // ------------------------------------------------------------------------
+  // Blind route benchmark
+  // ------------------------------------------------------------------------
+  function syncBenchLabels() {
+    const s = Number(dom.scaleErrorSlider.value);
+    dom.scaleErrorValue.textContent = `${s.toFixed(2)}×`;
+    dom.scaleErrorValue.title = `${fmtSigned((s - 1) * 100, 0, "%")} speed scale bias`;
+    dom.yawNoiseValue.textContent = `${Number(dom.yawNoiseSlider.value).toFixed(1)} °/s`;
+    dom.minTurnsValue.textContent = String(Number(dom.minTurnsSlider.value));
+  }
 
-      dom.evalMeanErr.textContent = formatMeters(meanErr);
-      dom.evalMeanErr.className = `eval-v mono ${errorColorClass(meanErr)}`;
-
-      dom.evalRank.textContent = rank ? `#${rank}` : "MISS";
-      dom.evalRank.className = `eval-v mono ${rank === 1 ? "val-emerald" : rank ? "val-amber" : "val-rose"}`;
-
-      if (estScale && injScale) {
-        const expectedScale = 1.0 / injScale;
-        dom.evalScale.textContent = `${estScale.toFixed(2)}× (true ${expectedScale.toFixed(2)}×)`;
-      } else {
-        dom.evalScale.textContent = estScale ? `${estScale.toFixed(2)}×` : "--";
+  async function runBenchmark() {
+    if (S.busy.kind) return;
+    if (!S.activeMap) {
+      showNotice(dom.benchNotice, "Load a map first — routes are sampled from the active road graph.", "error");
+      return;
+    }
+    const seedRaw = dom.benchSeed.value.trim();
+    let seed = null;
+    if (seedRaw) {
+      if (!/^\d{1,10}$/.test(seedRaw) || Number(seedRaw) > 2147483647) {
+        showNotice(dom.benchNotice, "Seed must be an integer between 0 and 2147483647.", "error");
+        return;
       }
-    } else {
-      dom.stressEvalCard.classList.add("hidden");
+      seed = Number(seedRaw);
     }
+    const body = {
+      scale_error: Number(dom.scaleErrorSlider.value),
+      yaw_noise_deg: Number(dom.yawNoiseSlider.value),
+      min_turns: Number(dom.minTurnsSlider.value),
+      prefer_roundabout: dom.preferRoundabout.checked,
+      inference_mode: S.benchMode,
+    };
+    if (seed !== null) body.seed = seed;
 
-    // 3. Setup Synced Video Player (if video mode)
-    if (result.video_url) {
-      appState.hasSyncedVideo = true;
-      dom.videoPlayerCard.classList.remove("hidden");
-      dom.syncedVideo.src = result.video_url;
-      dom.syncedVideo.currentTime = 0;
-      dom.syncedVideo.playbackRate = appState.playbackSpeed;
-      dom.videoBlurStamp.classList.toggle("hidden", !result.privacy_blur);
-
-      const voMeta = result.vo_meta || {};
-      const parts = [];
-      if (result.filename) parts.push(result.filename);
-      const fpsVal = voMeta.sample_fps ?? voMeta.fps;
-      if (fpsVal) parts.push(`${Number(fpsVal).toFixed(1)} fps`);
-      if (voMeta.hfov_deg) parts.push(`FOV ${Math.round(voMeta.hfov_deg)}°`);
-      const framesVal = voMeta.n_frames ?? voMeta.frames_processed;
-      if (framesVal) parts.push(`${framesVal} frames`);
-      if (voMeta.roundabout_detected) parts.push(`RB ${voMeta.roundabout_spin || "DETECTED"}`);
-      if (voMeta.tunnel_detected) parts.push("TUNNEL");
-      dom.videoMetaStrip.textContent = parts.join(" · ") || "Synced visual odometry preview";
-    } else {
-      appState.hasSyncedVideo = false;
-      dom.syncedVideo.pause();
-      dom.syncedVideo.removeAttribute("src");
-      dom.videoPlayerCard.classList.add("hidden");
+    pause();
+    teardownVideo();
+    setBusy("bench", `BLIND BENCHMARK · ${MODE_SHORT[S.benchMode] || S.benchMode} · SAMPLING HIDDEN ROUTE`, dom.runBenchBtn);
+    dom.runBenchLabel.textContent = "Solving";
+    showNotice(dom.benchNotice, "");
+    try {
+      const res = await postJson("/api/stress-test", body);
+      ingestResult(res, "bench");
+    } catch (err) {
+      showNotice(dom.benchNotice, err.message, "error");
+    } finally {
+      clearBusy();
+      dom.runBenchLabel.textContent = "Run Blind Benchmark";
     }
-
-    // 4. Update Telemetry Headers, Turn Badges, Anonymity Bar, Scrubber Ticks
-    dom.telemetryDistBadge.textContent = `${Math.round(motion.total_dist_m || 0)} m · ${appState.durationSec.toFixed(1)} s`;
-    dom.ghostAnchorReadout.textContent = `ANCHOR STEP ${result.anchor_step ?? 0} · ${(result.n_particles || 0).toLocaleString()} SEEDS`;
-
-    renderTurnBadges(motion.detected_turns || []);
-    renderAnonymityBar(result.anonymity_cutoff_sec, appState.durationSec);
-    renderScrubberMarkers(motion.detected_turns || [], result.anonymity_cutoff_sec, appState.durationSec);
-    renderCandidatesDrawer(result.candidates || []);
-
-    // 5. Enable Playback Controls & Render Map
-    dom.playPauseBtn.disabled = false;
-    dom.timelineScrubber.disabled = false;
-    dom.gtToggleWrap.classList.toggle("hidden", !result.ground_truth);
-
-    renderFullMatchOnMap();
-    // Zoom out slightly to city extent first so user watches the entire city particle cloud collapse!
-    if (result.map_summary) {
-      renderCityBounds(result.map_summary, true);
-    }
-
-    // Render frame 0 & immediately launch Particle Collapse animation!
-    updateFrameAtTime(0, true);
-    startPlayback();
   }
 
-  function errorColorClass(errM) {
-    if (errM === null || errM === undefined) return "";
-    if (errM <= 55) return "val-emerald";
-    if (errM <= 160) return "val-amber";
-    return "val-rose";
+  // ------------------------------------------------------------------------
+  // Result ingestion
+  // ------------------------------------------------------------------------
+  function resolveStatusKey(res) {
+    if (!res) return null;
+    if (res.status_v2 && STATUS[res.status_v2]) return res.status_v2;
+    return LEGACY_STATUS[String(res.lock_status || "").toUpperCase()] || "SEARCHING";
   }
 
-  function updateLockPill(status, confPct) {
-    dom.lockStatusPill.classList.remove(
-      "status-standby",
-      "status-locked",
-      "status-converging",
-      "status-ambiguous"
-    );
-    if (!status) {
-      dom.lockStatusPill.classList.add("status-standby");
-      dom.lockStatusText.textContent = "STANDBY";
-      dom.lockConfText.textContent = "";
-      return;
-    }
-    const s = String(status).toUpperCase();
-    dom.lockStatusText.textContent = s;
-    dom.lockConfText.textContent = Number.isFinite(Number(confPct))
-      ? `${Number(confPct).toFixed(1)}%`
-      : "";
-    if (s === "LOCKED") dom.lockStatusPill.classList.add("status-locked");
-    else if (s === "CONVERGING") dom.lockStatusPill.classList.add("status-converging");
-    else dom.lockStatusPill.classList.add("status-ambiguous");
-  }
+  const isLive = () => S.mode === "live";
+  const hasGT = () => Boolean(S.result?.ground_truth?.geojson_coords?.length >= 2);
+  const candidates = () => (S.result && Array.isArray(S.result.candidates) ? S.result.candidates : []);
+  const selectedCandidate = () => {
+    const c = candidates();
+    return c.find((x) => x.rank === S.selectedRank) || c[0] || null;
+  };
+  const finalMeta = () => STATUS[S.statusKey] || STATUS.SEARCHING;
+  const effectiveSource = () => (isLive() ? "causal" : S.replaySource);
 
-  function resetTelemetryToStandby() {
-    updateLockPill(null, null);
-    dom.solveTimeBadge.textContent = "IDLE";
-    dom.stressEvalCard.classList.add("hidden");
-    dom.gtToggleWrap.classList.add("hidden");
-    dom.telemetryDistBadge.textContent = "0 m · 0.0 s";
-    dom.ghostSpeedReadout.textContent = "0.0 m/s";
-    dom.ghostAnchorReadout.textContent = "NO TRAJECTORY";
-    dom.compassNeedleGroup.setAttribute("transform", "rotate(0 44 44)");
-    dom.compassYawVal.textContent = "0.0°/s";
-    dom.compassHdgVal.textContent = "ΔHDG 0°";
-    dom.turnsCountBadge.textContent = "0";
-    dom.turnBadgesList.innerHTML =
-      '<div class="empty-hint mono">Run a test or upload video to detect turns.</div>';
-    dom.anonymityBadge.textContent = "--";
-    dom.anonymitySafeZone.style.width = "100%";
-    dom.anonymityExposedZone.style.width = "0%";
-    dom.anonymityCutoffPin.classList.add("hidden");
-    dom.anonymityPlayhead.style.left = "0%";
-    dom.anonymityCaption.textContent =
-      "Measures the exact second turn geometry collapses to <260 m unique on the road graph.";
-
-    dom.candidatesCount.textContent = "0";
-    dom.candidatesList.innerHTML = `
-      <div class="drawer-empty">
-        <div class="drawer-empty-icon">◎</div>
-        <div class="drawer-empty-title">Ready to Geolocate</div>
-        <div class="drawer-empty-sub">
-          Click <strong>Run Hidden Route Test</strong> for a 1-click live demo on any city, or upload a driving clip.
-        </div>
-      </div>`;
-
-    dom.playPauseBtn.disabled = true;
-    dom.timelineScrubber.disabled = true;
-    dom.timelineScrubber.value = "0";
-    dom.scrubberMarkers.innerHTML = "";
-    dom.playbackTimeText.textContent = "0:00.0 / 0:00.0";
-    dom.playbackStepText.textContent = "STEP 0 / 0";
-    dom.playbackSpreadText.textContent = "-- m";
-    dom.playbackEssText.textContent = "--";
-    dom.livePinpointHud.classList.add("hidden");
-    drawGhostCanvas([], 0, []);
-  }
-
-  // --------------------------------------------------------------------------
-  // Turn Badges, Anonymity Bar, Scrubber Ticks & Candidates Drawer
-  // --------------------------------------------------------------------------
-  function renderTurnBadges(turns) {
-    dom.turnsCountBadge.textContent = String(turns.length);
-    if (!turns.length) {
-      dom.turnBadgesList.innerHTML =
-        '<div class="empty-hint mono">No sharp turns (&gt;26°) detected.</div>';
-      return;
-    }
-    dom.turnBadgesList.innerHTML = "";
-    turns.forEach((tr, idx) => {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "turn-badge";
-      btn.dataset.time = String(tr.time_sec);
-      const deg = Math.round(Number(tr.angle_deg) || 0);
-      const sign = deg > 0 ? "+" : "";
-      const dir = tr.direction || (deg >= 0 ? "LEFT" : "RIGHT");
-      btn.textContent = `T${idx + 1}: ${sign}${deg}° ${dir} @ ${Number(tr.time_sec).toFixed(1)}s`;
-      btn.title = "Jump playback to this turn";
-      btn.addEventListener("click", () => {
-        seekToTime(Number(tr.time_sec));
-      });
-      dom.turnBadgesList.appendChild(btn);
+  function computeSymRanks(res) {
+    const set = new Set();
+    if (resolveStatusKey(res) !== "MULTI_MODAL_SYMMETRY") return set;
+    const c = Array.isArray(res.candidates) ? res.candidates : [];
+    if (c.length < 2) return set;
+    const top = Number(c[0].score);
+    c.forEach((x) => {
+      if (isNum(x.score) && isNum(top) && top - Number(x.score) <= SYM_SCORE_DELTA + 1e-9) set.add(x.rank);
     });
+    if (set.size < 2) c.slice(0, 2).forEach((x) => set.add(x.rank));
+    return set;
   }
 
-  function updateTurnBadgesHighlight(curTime) {
-    const badges = dom.turnBadgesList.querySelectorAll(".turn-badge");
-    badges.forEach((b) => {
-      const t = Number(b.dataset.time);
-      const isCurrent = Math.abs(curTime - t) <= 1.3;
-      const isPassed = curTime >= t - 0.15;
-      b.classList.toggle("current", isCurrent);
-      b.classList.toggle("passed", isPassed && !isCurrent);
-    });
-  }
-
-  function renderAnonymityBar(cutoffSec, durationSec) {
-    if (cutoffSec === null || cutoffSec === undefined || !Number.isFinite(Number(cutoffSec))) {
-      dom.anonymityBadge.textContent = "AMBIGUOUS (>260 m)";
-      dom.anonymityBadge.className = "anonymity-badge mono val-cyan";
-      dom.anonymitySafeZone.style.width = "100%";
-      dom.anonymityExposedZone.style.width = "0%";
-      dom.anonymityCutoffPin.classList.add("hidden");
-      dom.anonymityCaption.textContent =
-        "Spread never dropped below 260 m — clip remained geometrically ambiguous across multiple streets.";
-      return;
-    }
-
-    const pct = Math.max(0, Math.min(100, (Number(cutoffSec) / Math.max(durationSec, 0.1)) * 100));
-    dom.anonymityBadge.textContent = `UNIQUE @ ${formatShortClock(cutoffSec)}`;
-    dom.anonymityBadge.className = "anonymity-badge mono val-amber";
-    dom.anonymitySafeZone.style.width = `${pct.toFixed(1)}%`;
-    dom.anonymityExposedZone.style.width = `${(100 - pct).toFixed(1)}%`;
-    dom.anonymityCutoffPin.style.left = `${pct.toFixed(1)}%`;
-    dom.anonymityCutoffPin.classList.remove("hidden");
-    dom.anonymityCaption.innerHTML = `Unique at <strong class="mono val-amber">${formatShortClock(
-      cutoffSec
-    )}</strong> — trim clip earlier to stay anonymous (&lt;260 m spread).`;
-  }
-
-  function renderScrubberMarkers(turns, cutoffSec, durationSec) {
-    dom.scrubberMarkers.innerHTML = "";
-    const dur = Math.max(durationSec, 0.1);
-    for (const tr of turns) {
-      const pct = Math.max(0, Math.min(100, (Number(tr.time_sec) / dur) * 100));
-      const tick = document.createElement("div");
-      tick.className = "scrubber-tick tick-turn";
-      tick.style.left = `${pct.toFixed(2)}%`;
-      dom.scrubberMarkers.appendChild(tick);
-    }
-    if (cutoffSec !== null && cutoffSec !== undefined && Number.isFinite(Number(cutoffSec))) {
-      const pct = Math.max(0, Math.min(100, (Number(cutoffSec) / dur) * 100));
-      const tick = document.createElement("div");
-      tick.className = "scrubber-tick tick-cutoff";
-      tick.style.left = `${pct.toFixed(2)}%`;
-      dom.scrubberMarkers.appendChild(tick);
-    }
-  }
-
-  function renderCandidatesDrawer(candidates) {
-    dom.candidatesCount.textContent = String(candidates.length);
-    if (!candidates.length) {
-      dom.candidatesList.innerHTML = `
-        <div class="drawer-empty">
-          <div class="drawer-empty-title">No Candidates Found</div>
-          <div class="drawer-empty-sub">Try a larger map radius or lower yaw noise.</div>
-        </div>`;
-      return;
-    }
-
-    dom.candidatesList.innerHTML = "";
-    candidates.forEach((cand) => {
-      const card = document.createElement("div");
-      card.className = `cand-card${cand.rank === appState.selectedCandidateRank ? " selected" : ""}`;
-      card.dataset.rank = String(cand.rank);
-
-      const streets =
-        cand.street_names && cand.street_names.length
-          ? cand.street_names.join(" → ")
-          : "Unnamed road segments";
-
-      let errHtml = "";
-      if (cand.endpoint_error_m !== undefined && cand.endpoint_error_m !== null) {
-        const errCls =
-          cand.endpoint_error_m <= 55
-            ? "err-good"
-            : cand.endpoint_error_m <= 160
-            ? "err-mid"
-            : "err-bad";
-        errHtml = `<span class="cand-err-pill mono ${errCls}">Err ${formatMeters(
-          cand.endpoint_error_m
-        )}</span>`;
-      }
-
-      const confPct = Math.max(0, Math.min(100, Number(cand.confidence_pct) || 0));
-
-      card.innerHTML = `
-        <div class="cand-top">
-          <div class="cand-rank-conf">
-            <span class="cand-rank mono${cand.rank === 1 ? " rank-1" : ""}">#${cand.rank}</span>
-            <span class="cand-conf mono">${confPct.toFixed(1)}%</span>
-          </div>
-          ${errHtml}
-        </div>
-        <div class="cand-bar-track">
-          <div class="cand-bar-fill" style="width:${Math.max(4, confPct)}%"></div>
-        </div>
-        <div class="cand-streets" title="${escapeHtml(streets)}">${escapeHtml(streets)}</div>
-        <div class="cand-meta mono">
-          <span>Scale ${Number(cand.est_speed_scale || 1).toFixed(2)}×</span>
-          <span>${Math.round(cand.matched_dist_m || 0)} m</span>
-          <span>${cand.particle_count ?? 0} beams</span>
-        </div>
-      `;
-
-      card.addEventListener("click", () => {
-        selectCandidate(cand.rank, true);
-      });
-      dom.candidatesList.appendChild(card);
-    });
-  }
-
-  function selectCandidate(rank, flyTo = true) {
-    if (!appState.currentResult) return;
-    appState.selectedCandidateRank = rank;
-
-    dom.candidatesList.querySelectorAll(".cand-card").forEach((el) => {
-      el.classList.toggle("selected", Number(el.dataset.rank) === rank);
-    });
-
-    renderSelectedAndAltRoutes();
-    updateFrameAtTime(appState.playbackTimeSec, true);
-
-    if (flyTo) {
-      const cand = (appState.currentResult.candidates || []).find((c) => c.rank === rank);
-      if (cand && cand.geojson_coords && cand.geojson_coords.length >= 2) {
-        fitCoords(cand.geojson_coords);
-      }
-    }
-  }
-
-  // --------------------------------------------------------------------------
-  // Map GeoJSON Rendering (Routes, Ground Truth, Animated Particle Cloud)
-  // --------------------------------------------------------------------------
-  function renderFullMatchOnMap() {
-    if (!appState.mapReady || !appState.currentResult) return;
-    const res = appState.currentResult;
-
-    // Ground Truth Line
-    const gtSrc = appState.map.getSource("gt-route");
-    if (gtSrc) {
-      if (res.ground_truth?.geojson_coords?.length >= 2) {
-        gtSrc.setData({
-          type: "FeatureCollection",
-          features: [
-            {
-              type: "Feature",
-              geometry: {
-                type: "LineString",
-                coordinates: res.ground_truth.geojson_coords,
-              },
-              properties: {},
-            },
-          ],
-        });
-      } else {
-        gtSrc.setData(emptyFeatureCollection());
-      }
-    }
-
-    renderSelectedAndAltRoutes();
-    applyLayerVisibility();
-  }
-
-  function renderSelectedAndAltRoutes() {
-    if (!appState.mapReady || !appState.currentResult) return;
-    const res = appState.currentResult;
-    const candidates = res.candidates || [];
-    const selected =
-      candidates.find((c) => c.rank === appState.selectedCandidateRank) || candidates[0];
-
-    const altFeatures = [];
-    for (const c of candidates) {
-      if (selected && c.rank === selected.rank) continue;
-      if (c.geojson_coords && c.geojson_coords.length >= 2) {
-        altFeatures.push({
-          type: "Feature",
-          geometry: { type: "LineString", coordinates: c.geojson_coords },
-          properties: { rank: c.rank },
-        });
-      }
-    }
-    const altSrc = appState.map.getSource("alt-routes");
-    if (altSrc) altSrc.setData({ type: "FeatureCollection", features: altFeatures });
-
-    const winSrc = appState.map.getSource("winner-route");
-    const markerFeatures = [];
-    if (selected && selected.geojson_coords && selected.geojson_coords.length >= 2) {
-      if (winSrc) {
-        winSrc.setData({
-          type: "FeatureCollection",
-          features: [
-            {
-              type: "Feature",
-              geometry: { type: "LineString", coordinates: selected.geojson_coords },
-              properties: { rank: selected.rank },
-            },
-          ],
-        });
-      }
-      markerFeatures.push({
-        type: "Feature",
-        geometry: { type: "Point", coordinates: selected.geojson_coords[0] },
-        properties: { kind: "start" },
-      });
-      markerFeatures.push({
-        type: "Feature",
-        geometry: {
-          type: "Point",
-          coordinates: selected.geojson_coords[selected.geojson_coords.length - 1],
-        },
-        properties: { kind: "end" },
-      });
-    } else if (winSrc) {
-      winSrc.setData(emptyFeatureCollection());
-    }
-
-    if (res.ground_truth?.geojson_coords?.length >= 2 && dom.toggleGroundTruth.checked) {
-      const gtCoords = res.ground_truth.geojson_coords;
-      markerFeatures.push({
-        type: "Feature",
-        geometry: { type: "Point", coordinates: gtCoords[gtCoords.length - 1] },
-        properties: { kind: "gt_end" },
-      });
-    }
-
-    const mkSrc = appState.map.getSource("route-markers");
-    if (mkSrc) mkSrc.setData({ type: "FeatureCollection", features: markerFeatures });
-  }
-
-  function renderParticleSnapshot(snap) {
-    if (!appState.mapReady) return;
-    const src = appState.map.getSource("particles");
-    if (!src) return;
-    if (!snap || !snap.points || !snap.points.length) {
-      src.setData(emptyFeatureCollection());
-      return;
-    }
-    const features = snap.points.map((pt) => ({
-      type: "Feature",
-      geometry: { type: "Point", coordinates: pt },
-      properties: {},
-    }));
-    src.setData({ type: "FeatureCollection", features });
-  }
-
-  // --------------------------------------------------------------------------
-  // Synchronized Playback Engine (Particles + Ghost Snake + Compass + Video)
-  // --------------------------------------------------------------------------
-  function startPlayback() {
-    if (!appState.currentResult) return;
-    if (appState.playbackTimeSec >= appState.durationSec - 0.05) {
-      appState.playbackTimeSec = 0;
-      if (appState.hasSyncedVideo) {
-        try {
-          dom.syncedVideo.currentTime = 0;
-        } catch {}
-      }
-    }
-    appState.isPlaying = true;
-    appState.lastRafTs = null;
-    dom.playPauseIcon.textContent = "❚❚";
-
-    if (appState.hasSyncedVideo) {
-      dom.syncedVideo.playbackRate = appState.playbackSpeed;
-      dom.syncedVideo.play().catch(() => {});
-    }
-
-    if (appState.rafId !== null) cancelAnimationFrame(appState.rafId);
-    appState.rafId = requestAnimationFrame(playbackLoop);
-  }
-
-  function stopPlayback() {
-    appState.isPlaying = false;
-    appState.lastRafTs = null;
-    dom.playPauseIcon.textContent = "▶";
-    if (appState.rafId !== null) {
-      cancelAnimationFrame(appState.rafId);
-      appState.rafId = null;
-    }
-    if (appState.hasSyncedVideo && !dom.syncedVideo.paused) {
-      dom.syncedVideo.pause();
-    }
-  }
-
-  function togglePlayback() {
-    if (!appState.currentResult) return;
-    if (appState.isPlaying) stopPlayback();
-    else startPlayback();
-  }
-
-  function seekToTime(targetSec) {
-    if (!appState.currentResult) return;
-    const clamped = Math.max(0, Math.min(appState.durationSec, targetSec));
-    appState.playbackTimeSec = clamped;
-    if (appState.hasSyncedVideo && Number.isFinite(dom.syncedVideo.duration)) {
-      try {
-        dom.syncedVideo.currentTime = Math.min(clamped, dom.syncedVideo.duration);
-      } catch {}
-    }
-    updateFrameAtTime(clamped, true);
-  }
-
-  function playbackLoop(ts) {
-    if (!appState.isPlaying) return;
-
-    if (appState.hasSyncedVideo && !dom.syncedVideo.paused && !dom.syncedVideo.ended) {
-      appState.playbackTimeSec = Math.min(dom.syncedVideo.currentTime, appState.durationSec);
-    } else {
-      if (appState.lastRafTs !== null) {
-        const dt = Math.min(0.12, (ts - appState.lastRafTs) / 1000);
-        // Pace nicely so a 60s route animates smoothly in real time scaled by speed,
-        // with a crisp minimum speed factor for Stress Test (no video) so collapse feels electric
-        const baseScale = appState.hasSyncedVideo ? 1.0 : 3.2;
-        appState.playbackTimeSec += dt * appState.playbackSpeed * baseScale;
-      }
-      appState.lastRafTs = ts;
-    }
-
-    if (appState.playbackTimeSec >= appState.durationSec) {
-      appState.playbackTimeSec = appState.durationSec;
-      updateFrameAtTime(appState.playbackTimeSec, true);
-      stopPlayback();
-      // Gently fly into the locked winner route once particle collapse finishes!
-      const winner = (appState.currentResult?.candidates || []).find(
-        (c) => c.rank === appState.selectedCandidateRank
-      );
-      if (winner?.geojson_coords?.length >= 2) {
-        fitCoords(winner.geojson_coords);
-      }
-      return;
-    }
-
-    updateFrameAtTime(appState.playbackTimeSec, false);
-    appState.rafId = requestAnimationFrame(playbackLoop);
-  }
-
-  function findSnapshotIndexForTime(snapshots, tSec) {
-    if (!snapshots || !snapshots.length) return -1;
-    let best = 0;
-    for (let i = 0; i < snapshots.length; i += 1) {
-      if (Number(snapshots[i].time_sec) <= tSec + 0.05) {
-        best = i;
-      } else {
-        break;
-      }
-    }
-    return best;
-  }
-
-  function updateFrameAtTime(tSec, forceSnap = false) {
-    const res = appState.currentResult;
-    if (!res) return;
-
-    const dur = Math.max(appState.durationSec, 0.1);
-    const frac = Math.max(0, Math.min(1, tSec / dur));
-
-    // Scrubber & time display
-    dom.timelineScrubber.value = String(Math.round(frac * 1000));
-    dom.playbackTimeText.textContent = `${formatClock(tSec)} / ${formatClock(dur)}`;
-    dom.anonymityPlayhead.style.left = `${(frac * 100).toFixed(2)}%`;
-    if (appState.hasSyncedVideo) {
-      dom.videoTimeStamp.textContent = formatClock(tSec);
-    }
-
-    // Active snapshot (particle cloud + spread + ESS)
-    const snaps = res.snapshots || [];
-    const snapIdx = findSnapshotIndexForTime(snaps, tSec);
-    let activeSnap = null;
-    if (snapIdx >= 0) {
-      activeSnap = snaps[snapIdx];
-      dom.playbackStepText.textContent = `STEP ${activeSnap.step} / ${res.n_steps ?? 0}`;
-
-      const spread = Number(activeSnap.spread_m);
-      dom.playbackSpreadText.textContent = formatMeters(spread);
-      dom.playbackSpreadText.className = `spread-val ${
-        spread <= 260 ? "val-emerald" : spread <= 650 ? "val-amber" : "val-cyan"
-      }`;
-      dom.playbackEssText.textContent =
-        activeSnap.ess !== undefined ? Math.round(activeSnap.ess).toLocaleString() : "--";
-
-      if (forceSnap || snapIdx !== appState.lastRenderedSnapIdx) {
-        appState.lastRenderedSnapIdx = snapIdx;
-        renderParticleSnapshot(activeSnap);
-      }
-    }
-
-    // Live Per-Second Confident Pinpoint Beacon + Progressive Trail + HUD
-    updateLivePinpoint(tSec, activeSnap);
-
-    // Ghost trajectory canvas + live yaw compass + turn highlights
-    const motion = res.motion_summary || {};
-    const ghostPts = motion.ghost_points || [];
-    const turns = motion.detected_turns || [];
-    drawGhostCanvas(ghostPts, tSec, turns);
-    updateYawCompass(ghostPts, tSec);
-    updateTurnBadgesHighlight(tSec);
-  }
-
-  function formatCompassCardinal(deg) {
-    const dirs = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
-    const norm = ((Number(deg) || 0) % 360 + 360) % 360;
-    const idx = Math.round(norm / 45) % 8;
-    return `${String(Math.round(norm)).padStart(3, "0")}° ${dirs[idx]}`;
-  }
-
-  function formatLatLon(lat, lon) {
-    const la = Number(lat);
-    const lo = Number(lon);
-    if (!Number.isFinite(la) || !Number.isFinite(lo)) return "--";
-    const ns = la >= 0 ? "N" : "S";
-    const ew = lo >= 0 ? "E" : "W";
-    return `${Math.abs(la).toFixed(5)}° ${ns}, ${Math.abs(lo).toFixed(5)}° ${ew}`;
-  }
-
-  function approxMetersBetween(lat1, lon1, lat2, lon2) {
-    const dLat = (lat2 - lat1) * 111320;
-    const dLon = (lon2 - lon1) * 111320 * Math.cos((lat1 * Math.PI) / 180);
-    return Math.hypot(dLat, dLon);
-  }
-
-  function interpolateTimedPoint(timedPoints, tSec) {
-    if (!Array.isArray(timedPoints) || !timedPoints.length) return null;
-    if (tSec <= timedPoints[0].t) {
-      return { pt: timedPoints[0], trail: [[timedPoints[0].lon, timedPoints[0].lat]] };
-    }
-    const trail = [[timedPoints[0].lon, timedPoints[0].lat]];
-    for (let i = 1; i < timedPoints.length; i += 1) {
-      const p1 = timedPoints[i];
-      if (p1.t < tSec) {
-        trail.push([p1.lon, p1.lat]);
-        continue;
-      }
-      const p0 = timedPoints[i - 1];
-      const dt = Math.max(p1.t - p0.t, 1e-4);
-      const a = Math.max(0, Math.min(1, (tSec - p0.t) / dt));
-      const lon = p0.lon + (p1.lon - p0.lon) * a;
-      const lat = p0.lat + (p1.lat - p0.lat) * a;
-      // Shortest-arc heading interpolation
-      let dh = ((p1.hdg - p0.hdg + 540) % 360) - 180;
-      const hdg = (((p0.hdg + dh * a) % 360) + 360) % 360;
-      const street = a < 0.5 ? p0.street || p1.street : p1.street || p0.street;
-      trail.push([lon, lat]);
-      return { pt: { t: tSec, lon, lat, hdg, street }, trail };
-    }
-    const last = timedPoints[timedPoints.length - 1];
-    return { pt: last, trail };
-  }
-
-  function updateLivePinpoint(tSec, snap) {
-    const res = appState.currentResult;
-    if (!res) {
-      dom.livePinpointHud.classList.add("hidden");
-      return;
-    }
-
-    dom.livePinpointHud.classList.remove("hidden", "state-locked", "state-converging", "state-searching");
-
-    const candidates = res.candidates || [];
-    const selected =
-      candidates.find((c) => c.rank === appState.selectedCandidateRank) || candidates[0];
-    const interp = selected?.timed_points?.length
-      ? interpolateTimedPoint(selected.timed_points, tSec)
-      : null;
-
-    const localConf = Number(snap?.local_confidence_pct ?? 0);
-    const spreadM = Number(snap?.spread_m ?? 9999);
-    const isCausalLock = Boolean(snap?.is_pinpointed);
-    const cutoffSec =
-      res.anonymity_cutoff_sec !== null && res.anonymity_cutoff_sec !== undefined
-        ? Number(res.anonymity_cutoff_sec)
-        : null;
-    const isPostCutoffLock =
-      cutoffSec !== null && tSec >= cutoffSec - 0.1 && (res.lock_status === "LOCKED" || localConf >= 45);
-    const hasAnchorPassed = snap && snap.best_lat !== null && snap.best_lat !== undefined;
-
-    let mode = "searching";
-    if (isCausalLock || isPostCutoffLock) {
-      mode = "locked";
-    } else if (
-      hasAnchorPassed &&
-      (localConf >= 20 || spreadM <= 950 || appState.selectedCandidateRank > 1)
-    ) {
-      mode = "converging";
-    }
-
-    // Choose exact live vehicle coordinates: smooth 60fps timed_points along matched road
-    // when aligned with the active candidate, falling back to live snapshot leader otherwise.
-    let livePose = null;
-    if (mode !== "searching") {
-      if (interp && interp.pt) {
-        if (
-          appState.selectedCandidateRank === 1 &&
-          hasAnchorPassed &&
-          approxMetersBetween(interp.pt.lat, interp.pt.lon, snap.best_lat, snap.best_lon) > 350 &&
-          isCausalLock
-        ) {
-          livePose = {
-            lon: snap.best_lon,
-            lat: snap.best_lat,
-            hdg: snap.best_heading_deg ?? interp.pt.hdg,
-            street: snap.best_street || interp.pt.street || "Unnamed road",
-          };
-        } else {
-          livePose = interp.pt;
-        }
-      } else if (hasAnchorPassed) {
-        livePose = {
-          lon: snap.best_lon,
-          lat: snap.best_lat,
-          hdg: snap.best_heading_deg ?? 0,
-          street: snap.best_street || "Unnamed road",
-        };
-      }
-    }
-
-    // 1. Update Live Pinpoint Telemetry HUD card
-    if (mode === "locked" && livePose) {
-      dom.livePinpointHud.classList.add("state-locked");
-      dom.pinpointStateText.textContent = "PINPOINT LOCK";
-      const displayConf = Math.max(localConf, Number(selected?.confidence_pct || 0));
-      dom.pinpointConfText.textContent = `${displayConf.toFixed(1)}% · ${formatShortClock(tSec)}`;
-      dom.pinpointStreetText.textContent = livePose.street || "Unnamed road segment";
-      dom.pinpointCoordsText.textContent = `${formatLatLon(livePose.lat, livePose.lon)} · ${formatCompassCardinal(
-        livePose.hdg
-      )}`;
-    } else if (mode === "converging" && livePose) {
-      dom.livePinpointHud.classList.add("state-converging");
-      dom.pinpointStateText.textContent = `TRACKING #${selected?.rank ?? 1}`;
-      dom.pinpointConfText.textContent =
-        localConf > 0 ? `${localConf.toFixed(1)}% · ${formatShortClock(tSec)}` : formatShortClock(tSec);
-      dom.pinpointStreetText.textContent = livePose.street || "Narrowing candidate streets…";
-      dom.pinpointCoordsText.textContent = `${formatLatLon(livePose.lat, livePose.lon)} · ${formatCompassCardinal(
-        livePose.hdg
-      )}`;
-    } else {
-      dom.livePinpointHud.classList.add("state-searching");
-      dom.pinpointStateText.textContent = "SEARCHING";
-      dom.pinpointConfText.textContent = `SPREAD ${formatMeters(spreadM)}`;
-      dom.pinpointStreetText.textContent = "Not yet confident — awaiting unique turns";
-      dom.pinpointCoordsText.textContent = `t = ${formatClock(tSec)} · hiding unverified pinpoint`;
-    }
-
-    if (!appState.mapReady) return;
-    const pinSrc = appState.map.getSource("live-pinpoint");
-    const progSrc = appState.map.getSource("winner-progress");
-
-    if (livePose && dom.togglePinpoint.checked) {
-      if (pinSrc) {
-        pinSrc.setData({
-          type: "FeatureCollection",
-          features: [
-            {
-              type: "Feature",
-              geometry: { type: "Point", coordinates: [livePose.lon, livePose.lat] },
-              properties: {
-                state: mode,
-                heading: Number(livePose.hdg) || 0,
-              },
-            },
-          ],
-        });
-      }
-
-      // Smooth pulsing radar ring animation synced to RAF
-      const pulsePhase = 0.5 + 0.5 * Math.sin(performance.now() * 0.006);
-      if (appState.map.getLayer("live-pinpoint-pulse")) {
-        const baseR = mode === "locked" ? 16 : 13;
-        appState.map.setPaintProperty("live-pinpoint-pulse", "circle-radius", baseR + pulsePhase * 11);
-        appState.map.setPaintProperty(
-          "live-pinpoint-pulse",
-          "circle-opacity",
-          (mode === "locked" ? 0.34 : 0.22) * (1.0 - 0.55 * pulsePhase)
-        );
-      }
-
-      if (progSrc) {
-        if (interp && interp.trail && interp.trail.length >= 2) {
-          progSrc.setData({
-            type: "FeatureCollection",
-            features: [
-              {
-                type: "Feature",
-                geometry: { type: "LineString", coordinates: interp.trail },
-                properties: {},
-              },
-            ],
-          });
-        } else {
-          progSrc.setData(emptyFeatureCollection());
-        }
-      }
-
-      // Optional Follow-Cam smooth tracking when checked by user
-      if (dom.toggleFollowCam.checked && appState.isPlaying) {
-        const nowTs = performance.now();
-        if (nowTs - appState.lastFollowPanTs >= 180) {
-          appState.lastFollowPanTs = nowTs;
-          appState.map.easeTo({
-            center: [livePose.lon, livePose.lat],
-            zoom: Math.max(appState.map.getZoom(), 15.0),
-            duration: 240,
-            essential: true,
-          });
-        }
-      }
-    } else {
-      if (pinSrc) pinSrc.setData(emptyFeatureCollection());
-      if (progSrc) progSrc.setData(emptyFeatureCollection());
-    }
-  }
-
-  // --------------------------------------------------------------------------
-  // 2D Ghost Trajectory Canvas & Yaw Compass
-  // --------------------------------------------------------------------------
-  function drawGhostCanvas(ghostPts, curTime, turns) {
-    const canvas = dom.ghostCanvas;
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const cssW = Math.max(120, Math.round(rect.width || 380));
-    const cssH = Math.max(100, Math.round(rect.height || 175));
-    const dpr = window.devicePixelRatio || 1;
-    if (canvas.width !== cssW * dpr || canvas.height !== cssH * dpr) {
-      canvas.width = cssW * dpr;
-      canvas.height = cssH * dpr;
-    }
-
-    const ctx = canvas.getContext("2d");
-    ctx.save();
-    ctx.scale(dpr, dpr);
-    ctx.clearRect(0, 0, cssW, cssH);
-
-    // Tactical subtle grid
-    ctx.strokeStyle = "rgba(34, 211, 238, 0.065)";
-    ctx.lineWidth = 1;
-    const gridStep = 28;
-    for (let x = gridStep; x < cssW; x += gridStep) {
-      ctx.beginPath();
-      ctx.moveTo(x + 0.5, 0);
-      ctx.lineTo(x + 0.5, cssH);
-      ctx.stroke();
-    }
-    for (let y = gridStep; y < cssH; y += gridStep) {
-      ctx.beginPath();
-      ctx.moveTo(0, y + 0.5);
-      ctx.lineTo(cssW, y + 0.5);
-      ctx.stroke();
-    }
-
-    // Center reticle
-    ctx.strokeStyle = "rgba(148, 163, 184, 0.1)";
-    ctx.beginPath();
-    ctx.moveTo(cssW / 2, 16);
-    ctx.lineTo(cssW / 2, cssH - 16);
-    ctx.moveTo(16, cssH / 2);
-    ctx.lineTo(cssW - 16, cssH / 2);
-    ctx.stroke();
-
-    if (!ghostPts || ghostPts.length < 2) {
-      ctx.fillStyle = "rgba(100, 116, 139, 0.6)";
-      ctx.font = '11px "JetBrains Mono", monospace';
-      ctx.textAlign = "center";
-      ctx.fillText("AWAITING TURN GEOMETRY", cssW / 2, cssH / 2 + 4);
-      ctx.restore();
-      return;
-    }
-
-    // Compute bounding box in metric ghost coordinates
+  function prepareGhost(raw) {
+    const t0 = S.t0;
+    const pts = raw
+      .filter((p) => isNum(p.t) && isNum(p.x) && isNum(p.y))
+      .map((p) => ({ t: Number(p.t) - t0, x: Number(p.x), y: Number(p.y), v: Number(p.speed) || 0, w: Number(p.yaw_deg_s) || 0, s: 0 }));
     let minX = Infinity;
     let maxX = -Infinity;
     let minY = Infinity;
     let maxY = -Infinity;
-    for (const p of ghostPts) {
-      if (p.x < minX) minX = p.x;
-      if (p.x > maxX) maxX = p.x;
-      if (p.y < minY) minY = p.y;
-      if (p.y > maxY) maxY = p.y;
+    for (let i = 0; i < pts.length; i += 1) {
+      const p = pts[i];
+      if (i > 0) p.s = pts[i - 1].s + Math.hypot(p.x - pts[i - 1].x, p.y - pts[i - 1].y);
+      minX = Math.min(minX, p.x);
+      maxX = Math.max(maxX, p.x);
+      minY = Math.min(minY, p.y);
+      maxY = Math.max(maxY, p.y);
     }
-    const spanX = Math.max(maxX - minX, 30);
-    const spanY = Math.max(maxY - minY, 30);
-    const padX = 32;
-    const padY = 28;
-    const scale = Math.min((cssW - padX * 2) / spanX, (cssH - padY * 2) / spanY);
-    const midX = (minX + maxX) * 0.5;
-    const midY = (minY + maxY) * 0.5;
-
-    const toPx = (gx, gy) => [
-      cssW * 0.5 + (gx - midX) * scale,
-      cssH * 0.5 - (gy - midY) * scale,
-    ];
-
-    // Update metric scale bar (~48px bar)
-    const barMeters = 48 / Math.max(scale, 1e-4);
-    const niceM = barMeters >= 200 ? Math.round(barMeters / 50) * 50 : Math.max(10, Math.round(barMeters / 10) * 10);
-    dom.ghostScaleBar.textContent = `${niceM} m`;
-
-    // 1. Dim full ghost skeleton
-    ctx.beginPath();
-    ghostPts.forEach((p, i) => {
-      const [px, py] = toPx(p.x, p.y);
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    });
-    ctx.strokeStyle = "rgba(34, 211, 238, 0.2)";
-    ctx.lineWidth = 2;
-    ctx.lineCap = "round";
-    ctx.lineJoin = "round";
-    ctx.stroke();
-
-    // 2. Active illuminated trail up to curTime
-    let headPt = ghostPts[0];
-    let prevPt = ghostPts[0];
-    ctx.beginPath();
-    let started = false;
-    for (let i = 0; i < ghostPts.length; i += 1) {
-      const p = ghostPts[i];
-      if (p.t <= curTime + 0.01) {
-        const [px, py] = toPx(p.x, p.y);
-        if (!started) {
-          ctx.moveTo(px, py);
-          started = true;
-        } else {
-          ctx.lineTo(px, py);
-        }
-        prevPt = headPt;
-        headPt = p;
-      } else {
-        // Interpolate partial segment to exact curTime
-        if (i > 0) {
-          const p0 = ghostPts[i - 1];
-          const dt = Math.max(p.t - p0.t, 1e-4);
-          const a = Math.max(0, Math.min(1, (curTime - p0.t) / dt));
-          const ix = p0.x + (p.x - p0.x) * a;
-          const iy = p0.y + (p.y - p0.y) * a;
-          const [px, py] = toPx(ix, iy);
-          if (started) ctx.lineTo(px, py);
-          prevPt = p0;
-          headPt = {
-            t: curTime,
-            x: ix,
-            y: iy,
-            speed: p0.speed + (p.speed - p0.speed) * a,
-            yaw_deg_s: p0.yaw_deg_s + (p.yaw_deg_s - p0.yaw_deg_s) * a,
-          };
-        }
+    // Origin (clip start) is always inside the plotted extent.
+    if (pts.length) {
+      minX = Math.min(minX, pts[0].x);
+      minY = Math.min(minY, pts[0].y);
+    }
+    S.ghost = pts;
+    S.ghostBounds = pts.length ? { minX, maxX, minY, maxY } : null;
+    S.heading0 = Math.PI / 2;
+    for (let i = 1; i < pts.length; i += 1) {
+      const dx = pts[i].x - pts[0].x;
+      const dy = pts[i].y - pts[0].y;
+      if (Math.hypot(dx, dy) > 1.0) {
+        S.heading0 = Math.atan2(dy, dx);
         break;
       }
     }
+    S.lastRelHdg = 0;
+  }
 
-    ctx.save();
-    ctx.shadowColor = "#22d3ee";
-    ctx.shadowBlur = 10;
-    ctx.strokeStyle = "#22d3ee";
-    ctx.lineWidth = 2.6;
-    ctx.lineCap = "round";
-    ctx.lineJoin = "round";
-    ctx.stroke();
-    ctx.restore();
+  function collectManeuvers(res) {
+    const t0 = S.t0;
+    if (Array.isArray(res.maneuvers) && res.maneuvers.length) {
+      return res.maneuvers
+        .filter((m) => isNum(m.t_start))
+        .map((m) => ({
+          t: (isNum(m.t_mid) ? Number(m.t_mid) : Number(m.t_start)) - t0,
+          ta: Number(m.t_start) - t0,
+          tb: (isNum(m.t_end) ? Number(m.t_end) : Number(m.t_start)) - t0,
+          kind: m.kind || "TURN",
+          angle: m.a_net_deg,
+          dir: m.direction || "",
+        }));
+    }
+    const turns = res.motion_summary?.detected_turns || [];
+    return turns
+      .filter((tr) => isNum(tr.time_sec))
+      .map((tr) => {
+        const t = Number(tr.time_sec) - t0;
+        return { t, ta: t - 0.6, tb: t + 0.6, kind: "TURN", angle: tr.angle_deg, dir: tr.direction || "" };
+      });
+  }
 
-    // 3. Turn event markers along the ghost snake
-    if (turns && turns.length) {
-      turns.forEach((tr, idx) => {
-        const pt = sampleGhostAtTime(ghostPts, Number(tr.time_sec));
-        if (!pt) return;
-        const [tx, ty] = toPx(pt.x, pt.y);
-        const passed = curTime >= Number(tr.time_sec) - 0.15;
-        ctx.beginPath();
-        ctx.arc(tx, ty, passed ? 3.8 : 2.6, 0, Math.PI * 2);
-        ctx.fillStyle = passed ? "#f59e0b" : "rgba(245, 158, 11, 0.35)";
-        ctx.fill();
-        if (passed) {
-          ctx.fillStyle = "rgba(253, 230, 138, 0.92)";
-          ctx.font = '9px "JetBrains Mono", monospace';
-          ctx.textAlign = "left";
-          ctx.fillText(`T${idx + 1}`, tx + 5, ty - 4);
+  function ingestResult(res, kind) {
+    pause();
+    S.result = res;
+    S.kind = kind;
+    S.mode = ["live", "fixed_lag", "offline"].includes(res.inference_mode) ? res.inference_mode : "offline";
+    S.statusKey = resolveStatusKey(res);
+
+    const motion = res.motion_summary || {};
+    const ghostRaw = Array.isArray(motion.ghost_points) ? motion.ghost_points : [];
+    S.t0 = ghostRaw.length && isNum(ghostRaw[0].t) ? Number(ghostRaw[0].t) : 0;
+    prepareGhost(ghostRaw);
+
+    S.snaps = Array.isArray(res.snapshots) ? res.snapshots : [];
+    S.snapTimes = S.snaps.map((s) => Number(s.time_sec) - S.t0);
+    S.maneuvers = collectManeuvers(res);
+    S.manState = "";
+    S.cutoffT = isNum(res.anonymity_cutoff_sec) ? Number(res.anonymity_cutoff_sec) - S.t0 : null;
+
+    const lastSnap = S.snapTimes.length ? S.snapTimes[S.snapTimes.length - 1] : 0;
+    const lastGhost = S.ghost.length ? S.ghost[S.ghost.length - 1].t : 0;
+    S.duration = Math.max(Number(motion.duration_sec) || 0, lastSnap, lastGhost, 0.1);
+
+    const cands = candidates();
+    S.selectedRank = cands.length ? cands[0].rank : 1;
+    S.symRanks = computeSymRanks(res);
+    const hasTimed = cands.some((c) => Array.isArray(c.timed_points) && c.timed_points.length);
+    S.replaySource = isLive() || !hasTimed ? "causal" : "map";
+
+    S.t = 0;
+    S.lastSnapIdx = -2;
+    S.lastPoseKey = "";
+    S.causalTrailIdx = -2;
+    S.causalTrail = [];
+    S.revealed = !isLive();
+
+    if (res.map_summary && (!S.activeMap || S.activeMap.cache_key !== res.map_summary.cache_key)) {
+      setActiveMap(res.map_summary);
+    }
+
+    setSpeed(kind === "video" ? 1 : 4);
+    renderStatus();
+    renderPosterior();
+    renderRunline();
+    renderHypotheses();
+    renderScorecard();
+    renderManeuvers();
+    renderCutoff();
+    renderTicks();
+    renderReplaySourceControls();
+    setupVideo();
+
+    dom.mapHud.classList.remove("hidden");
+    dom.lyrGroundTruth.disabled = !hasGT();
+    dom.playBtn.disabled = false;
+    dom.stepBackBtn.disabled = false;
+    dom.stepFwdBtn.disabled = false;
+    dom.scrubber.disabled = false;
+
+    renderRoutes();
+    applyLayerVisibility();
+    fitForNewResult();
+    frame(0, true);
+    play();
+  }
+
+  function clearResult() {
+    pause();
+    S.result = null;
+    S.kind = null;
+    S.statusKey = null;
+    S.snaps = [];
+    S.snapTimes = [];
+    S.ghost = [];
+    S.ghostBounds = null;
+    S.maneuvers = [];
+    S.manState = "";
+    S.cutoffT = null;
+    S.symRanks = new Set();
+    S.duration = 0;
+    S.t = 0;
+    S.lastSnapIdx = -2;
+    S.lastPoseKey = "";
+    S.causalTrailIdx = -2;
+    S.causalTrail = [];
+    S.revealed = true;
+    teardownVideo();
+
+    setStateClass(dom.statusBadge, "st-idle");
+    dom.statusBadgeText.textContent = "STANDBY";
+    dom.statusBadgeConf.textContent = "";
+    dom.solveTime.textContent = "—";
+
+    setStateClass(dom.assessment, "st-idle");
+    dom.assessState.textContent = "STANDBY";
+    dom.assessMode.textContent = "";
+    dom.assessText.textContent = S.activeMap
+      ? "Run a video or a blind benchmark against the active map."
+      : "Load a map, then run a video or a blind benchmark.";
+    dom.hypModeNote.classList.add("hidden");
+    dom.hypCount.textContent = "0";
+    dom.hypList.replaceChildren();
+
+    [
+      [dom.pP25, dom.pP25Bar],
+      [dom.pP100, dom.pP100Bar],
+      [dom.pP1000, dom.pP1000Bar],
+      [dom.pNull, dom.pNullBar],
+      [dom.pCoverage, dom.pCoverageBar],
+    ].forEach(([v, b]) => {
+      v.textContent = "—";
+      setValueClass(v, null);
+      b.style.width = "0%";
+    });
+    dom.pNeff.textContent = "—";
+    setValueClass(dom.pNeff, null);
+    dom.pMargin.textContent = "margin —";
+    dom.pEntropy.textContent = "—";
+    dom.pEntropyGrade.textContent = "—";
+    setValueClass(dom.pEntropyGrade, null);
+
+    dom.retrievalTag.textContent = "RETRIEVAL";
+    dom.retrievalTag.classList.remove("tag-3ch");
+    dom.retrievalLine.textContent = "No run yet.";
+    dom.retrievalLine.title = "";
+    dom.runMetaLine.textContent = "";
+
+    dom.scorecard.classList.add("hidden");
+    renderManeuvers();
+    renderCutoff();
+    dom.scrubberTicks.replaceChildren();
+
+    dom.playBtn.disabled = true;
+    dom.stepBackBtn.disabled = true;
+    dom.stepFwdBtn.disabled = true;
+    dom.scrubber.disabled = true;
+    dom.scrubber.value = "0";
+    dom.playbackTime.textContent = "0:00.0 / 0:00.0";
+    dom.playbackStep.textContent = "STEP — / —";
+    dom.pbSpread.textContent = "—";
+    dom.pbSpread.className = "mono";
+    dom.pbEss.textContent = "—";
+    renderReplaySourceControls();
+
+    dom.mapHud.classList.add("hidden");
+    dom.lyrGroundTruth.disabled = true;
+
+    if (S.mapReady) {
+      ["alt", "gt", "sel", "trail", "particles", "unc", "markers", "beacon"].forEach((id) => setData(id, fc()));
+    }
+    applyLayerVisibility();
+    resetOdoReadouts();
+    drawOdometry(0);
+  }
+
+  // ------------------------------------------------------------------------
+  // Result panels
+  // ------------------------------------------------------------------------
+  function renderStatus() {
+    const res = S.result;
+    const key = S.statusKey;
+    const meta = finalMeta();
+    setStateClass(dom.statusBadge, meta.cls);
+    dom.statusBadgeText.textContent = meta.label;
+    dom.statusBadgeConf.textContent = key === "OUT_OF_MAP" ? "" : fmtPct(res.top_confidence_pct);
+    dom.solveTime.textContent = fmtMs(isNum(res.total_ms) ? res.total_ms : res.pf_ms);
+
+    const cal = res.calibration || {};
+    let detail = "";
+    switch (key) {
+      case "PINPOINT_LOCK":
+        detail = `P(100 m) = ${fmtProb(cal.p_100)}, margin ${fmtFixed(res.margin_over_second_pct, 1)} pts over #2.`;
+        break;
+      case "ROAD_IDENTIFIED":
+        detail = `P(100 m) = ${fmtProb(cal.p_100)}, N_eff = ${fmtFixed(cal.n_eff_modes, 2)}.`;
+        break;
+      case "REGION_IDENTIFIED":
+        detail = `P(1 km) = ${fmtProb(cal.p_1000)}, P(100 m) = ${fmtProb(cal.p_100)}.`;
+        break;
+      case "MULTI_MODAL_SYMMETRY":
+        detail = `${S.symRanks.size} symmetric hypotheses within Δscore ≤ ${SYM_SCORE_DELTA} (N_eff = ${fmtFixed(cal.n_eff_modes, 2)}).`;
+        break;
+      case "OUT_OF_MAP":
+        detail = `P_null = ${fmtProb(cal.p_null)} on ${S.activeMap?.name || "the active map"}.`;
+        break;
+      default:
+        detail = `N_eff = ${fmtFixed(cal.n_eff_modes, 2)}, final spread ${fmtMeters(res.final_spread_m)}.`;
+    }
+    setStateClass(dom.assessment, meta.cls);
+    dom.assessState.textContent = meta.label;
+    dom.assessMode.textContent = `${MODE_SHORT[S.mode]} · ${S.kind === "bench" ? "BENCHMARK" : "VIDEO"}`;
+    dom.assessText.textContent = `${meta.text} ${detail}`;
+
+    let note = "";
+    if (isLive()) {
+      note =
+        "Strict causal replay: the beacon uses only snapshot i at time t. Final hypotheses are drawn on the map once playback reaches the end of the clip.";
+    } else if (S.mode === "fixed_lag") {
+      note = "Fixed-lag run: MAP replay uses bounded look-ahead. Switch REPLAY to Causal to view forward-filter convergence.";
+    } else {
+      note = "Offline run: MAP replay is smoothed over the full clip. Switch REPLAY to Causal to view forward-filter convergence.";
+    }
+    dom.hypModeNote.textContent = note;
+    dom.hypModeNote.classList.remove("hidden");
+  }
+
+  function setProb(valEl, barEl, p) {
+    valEl.textContent = fmtProb(p);
+    barEl.style.width = isNum(p) ? `${clamp(Number(p) * 100, 0, 100).toFixed(1)}%` : "0%";
+  }
+
+  function renderPosterior() {
+    const res = S.result;
+    const cal = res.calibration || {};
+    setProb(dom.pP25, dom.pP25Bar, cal.p_25);
+    setProb(dom.pP100, dom.pP100Bar, cal.p_100);
+    setProb(dom.pP1000, dom.pP1000Bar, cal.p_1000);
+    setProb(dom.pNull, dom.pNullBar, cal.p_null);
+    setValueClass(dom.pNull, isNum(cal.p_null) ? (cal.p_null >= 0.6 ? "v-bad" : cal.p_null >= 0.15 ? "v-warn" : null) : null);
+    setValueClass(dom.pP100, isNum(cal.p_100) && cal.p_100 >= 0.8 ? "v-good" : null);
+
+    dom.pNeff.textContent = fmtFixed(cal.n_eff_modes, 2);
+    setValueClass(dom.pNeff, isNum(cal.n_eff_modes) && cal.n_eff_modes >= 1.85 ? "v-warn" : null);
+    dom.pMargin.textContent = isNum(res.margin_over_second_pct)
+      ? `margin ${fmtFixed(res.margin_over_second_pct, 1)}`
+      : "margin —";
+    dom.pMargin.title = "Confidence margin of #1 over #2 (percentage points)";
+
+    dom.pCoverage.textContent = fmtPct(res.coverage_pct);
+    dom.pCoverageBar.style.width = isNum(res.coverage_pct) ? `${clamp(Number(res.coverage_pct), 0, 100)}%` : "0%";
+
+    const ent = res.entropy || {};
+    if (isNum(ent.entropy_bits)) {
+      dom.pEntropy.textContent = fmtFixed(ent.entropy_bits, 1);
+      const grade = String(ent.grade || "—");
+      dom.pEntropyGrade.textContent = grade;
+      dom.pEntropyGrade.title = `${fmtInt(ent.maneuver_count)} maneuvers · ${fmtMeters(ent.total_dist_m)} · ${fmtFixed(ent.total_abs_turn_deg, 0)}° total |turn| · ${fmtInt(ent.roundabout_chicane_count)} RB/chicane`;
+      setValueClass(
+        dom.pEntropyGrade,
+        grade === "INSUFFICIENT" ? "v-bad" : grade === "LOW" ? "v-warn" : grade === "HIGH" ? "v-good" : null
+      );
+    } else {
+      dom.pEntropy.textContent = "—";
+      dom.pEntropyGrade.textContent = S.kind === "bench" ? "n/a · synthetic" : "not reported";
+      dom.pEntropyGrade.title = "";
+      setValueClass(dom.pEntropyGrade, null);
+    }
+  }
+
+  function renderRunline() {
+    const res = S.result;
+    const rm = res.retrieval_meta || {};
+    const edges = isNum(rm.graph_edges) ? rm.graph_edges : res.map_summary?.num_edges;
+    if (rm.used_3channel) {
+      dom.retrievalTag.textContent = "3-CHANNEL";
+      dom.retrievalTag.classList.add("tag-3ch");
+      dom.retrievalLine.textContent = `3-Channel Retrieval: ${fmtInt(rm.corridors_searched || 0)} corridors searched in ${fmtMs(rm.retrieval_ms)} across ${fmtInt(edges)} edges`;
+      const corr = Array.isArray(rm.corridor_edges) ? rm.corridor_edges.map((e, i) => `C${i + 1}: ${fmtInt(e)} edges, ${rm.halo_rings?.[i] ?? "—"} halo rings`) : [];
+      dom.retrievalLine.title = corr.length ? corr.join("\n") : "No corridor matched the motion signature.";
+    } else {
+      dom.retrievalTag.textContent = "DIRECT";
+      dom.retrievalTag.classList.remove("tag-3ch");
+      dom.retrievalLine.textContent = `Direct beam search · single corridor · ${fmtInt(edges)} edges (city scale)`;
+      dom.retrievalLine.title = "Graph at or below the 28,000-edge city-scale threshold; Stage 2+3 beam runs on the full graph.";
+    }
+    const meta = [
+      MODE_SHORT[S.mode],
+      `PF ${fmtMs(res.pf_ms)}`,
+      `total ${fmtMs(res.total_ms)}`,
+      `anchors ${fmtInt(res.anchors_used)}/${fmtInt(res.anchor_candidates)}`,
+      `${fmtInt(res.n_particles)} particles`,
+      `${fmtInt(res.n_steps)} steps`,
+    ];
+    dom.runMetaLine.textContent = meta.join(" · ");
+  }
+
+  function hypCardHtml(c, sym) {
+    const conf = clamp(Number(c.confidence_pct) || 0, 0, 100);
+    const streets =
+      Array.isArray(c.street_names) && c.street_names.length
+        ? c.street_names.map((s) => `<span>${escapeHtml(s || "Unnamed")}</span>`).join('<span class="sep">→</span>')
+        : '<span class="v-dim">Unnamed road segments</span>';
+    const tags = [];
+    if (sym) tags.push('<span class="tag tag-warn mono">SYM</span>');
+    if (isNum(c.corridor_rank)) tags.push(`<span class="tag mono" title="Retrieval corridor rank">C${c.corridor_rank}</span>`);
+    if (typeof c.strict_pass === "boolean") {
+      tags.push(c.strict_pass ? '<span class="tag tag-installed mono">PASS</span>' : '<span class="tag tag-bad mono">FAIL</span>');
+    }
+    const kv = (k, v) => `<span class="hc-kv"><span class="hc-k">${k}</span><span class="hc-v mono">${v}</span></span>`;
+    let gt = "";
+    if (isNum(c.endpoint_error_m)) {
+      gt =
+        '<span class="hc-gt mono">' +
+        `<span>End <b class="${errClass(c.endpoint_error_m)}">${fmtMeters(c.endpoint_error_m)}</b></span>` +
+        `<span>Sym <b class="${errClass(c.mean_route_error_m)}">${fmtMeters(c.mean_route_error_m)}</b></span>` +
+        `<span>Overlap <b>${fmtPct(c.directed_overlap_pct, 0)}</b></span>` +
+        "</span>";
+    }
+    return (
+      `<span class="hc-top"><span class="hc-rank mono">#${c.rank}</span><span class="hc-conf mono">${conf.toFixed(1)}%</span><span class="hc-tags">${tags.join("")}</span></span>` +
+      `<span class="hc-bar"><i style="width:${Math.max(1.5, conf).toFixed(1)}%"></i></span>` +
+      '<span class="hc-grid">' +
+      kv("S3 score", fmtFixed(c.stage3_score, 2)) +
+      kv("Hdg MAE", isNum(c.heading_mae_deg) ? `${fmtFixed(c.heading_mae_deg, 1)}°` : "—") +
+      kv("Shape RMS", isNum(c.shape_rms_m) ? `${fmtFixed(c.shape_rms_m, 1)} m` : "—") +
+      kv("Coverage", fmtPct(c.coverage_pct)) +
+      kv("Est scale", isNum(c.est_speed_scale) ? `${fmtFixed(c.est_speed_scale, 3)}×` : "—") +
+      kv("Length", fmtMeters(c.matched_dist_m)) +
+      "</span>" +
+      `<span class="hc-streets">${streets}</span>` +
+      gt
+    );
+  }
+
+  function renderHypotheses() {
+    const cands = candidates();
+    dom.hypCount.textContent = String(cands.length);
+    if (!cands.length) {
+      const li = document.createElement("li");
+      li.className = "hyp-empty";
+      li.textContent =
+        S.statusKey === "OUT_OF_MAP"
+          ? "No hypotheses — the trajectory does not match the active region."
+          : "No hypotheses returned.";
+      dom.hypList.replaceChildren(li);
+      return;
+    }
+    const nodes = cands.map((c) => {
+      const li = document.createElement("li");
+      const btn = document.createElement("button");
+      const sym = S.symRanks.has(c.rank);
+      btn.type = "button";
+      btn.className = `hcard${sym ? " sym" : ""}${c.rank === S.selectedRank ? " selected" : ""}`;
+      btn.dataset.rank = String(c.rank);
+      if (c.rank === S.selectedRank) btn.setAttribute("aria-current", "true");
+      btn.setAttribute("aria-label", `Hypothesis ${c.rank}, ${fmtPct(c.confidence_pct)} confidence${sym ? ", symmetric mode" : ""}`);
+      btn.innerHTML = hypCardHtml(c, sym);
+      btn.addEventListener("click", () => selectCandidate(c.rank, true));
+      li.appendChild(btn);
+      return li;
+    });
+    dom.hypList.replaceChildren(...nodes);
+  }
+
+  function selectCandidate(rank, focus) {
+    if (!S.result) return;
+    S.selectedRank = rank;
+    dom.hypList.querySelectorAll(".hcard").forEach((el) => {
+      const on = Number(el.dataset.rank) === rank;
+      el.classList.toggle("selected", on);
+      if (on) el.setAttribute("aria-current", "true");
+      else el.removeAttribute("aria-current");
+    });
+    if (isLive() && !S.revealed) {
+      pause();
+      seek(S.duration);
+    }
+    S.lastPoseKey = "";
+    renderRoutes();
+    applyLayerVisibility();
+    frame(S.t, true);
+    if (focus) fitCandidate(rank);
+  }
+
+  function errClass(m) {
+    if (!isNum(m)) return "";
+    const v = Number(m);
+    if (v <= 50) return "v-good";
+    if (v <= 150) return "v-warn";
+    return "v-bad";
+  }
+
+  function renderScorecard() {
+    const res = S.result;
+    const ev = res.eval;
+    if (!ev || !res.ground_truth) {
+      dom.scorecard.classList.add("hidden");
+      return;
+    }
+    dom.scorecard.classList.remove("hidden");
+    dom.scSeed.textContent = isNum(res.seed) ? `seed ${res.seed}` : "seed —";
+
+    dom.scEndpoint.textContent = fmtMeters(ev.top1_error_m);
+    setValueClass(dom.scEndpoint, errClass(ev.top1_error_m) || null);
+    dom.scSymmetric.textContent = fmtMeters(ev.top1_mean_route_error_m);
+    setValueClass(dom.scSymmetric, errClass(ev.top1_mean_route_error_m) || null);
+    dom.scOverlap.textContent = fmtPct(ev.top1_overlap_pct, 1);
+    const ov = Number(ev.top1_overlap_pct);
+    setValueClass(dom.scOverlap, isNum(ov) ? (ov >= 80 ? "v-good" : ov >= 50 ? "v-warn" : "v-bad") : null);
+    dom.scRank.textContent = isNum(ev.matched_rank) ? `#${ev.matched_rank}` : "MISS";
+    setValueClass(dom.scRank, ev.matched_rank === 1 ? "v-good" : isNum(ev.matched_rank) ? "v-warn" : "v-bad");
+    dom.scPass.textContent = ev.top1_strict_pass ? "PASS" : "FAIL";
+    setValueClass(dom.scPass, ev.top1_strict_pass ? "v-good" : "v-bad");
+    dom.scTop3.textContent = fmtMeters(ev.best_top3_error_m);
+    setValueClass(dom.scTop3, errClass(ev.best_top3_error_m) || null);
+
+    const est = candidates()[0]?.est_speed_scale;
+    const inj = res.ground_truth.injected_scale_error;
+    if (isNum(est) && isNum(inj) && Number(inj) > 0) {
+      dom.scScale.textContent = `${fmtFixed(est, 3)}× / ${(1 / Number(inj)).toFixed(3)}×`;
+    } else {
+      dom.scScale.textContent = isNum(est) ? `${fmtFixed(est, 3)}× / —` : "—";
+    }
+    dom.scScale.title = `Injected: scale ${fmtFixed(inj, 2)}×, yaw noise ${fmtFixed(res.ground_truth.injected_yaw_noise_deg, 1)} °/s · route ${fmtMeters(res.ground_truth.total_dist_m)}, ${fmtInt(res.ground_truth.turn_count)} turns`;
+  }
+
+  function renderManeuvers() {
+    const list = S.maneuvers;
+    dom.maneuverCount.textContent = String(list.length);
+    if (!list.length) {
+      const tr = document.createElement("tr");
+      tr.className = "empty";
+      const td = document.createElement("td");
+      td.colSpan = 5;
+      td.textContent = S.result ? "No maneuvers above detection threshold." : "No trajectory loaded.";
+      tr.appendChild(td);
+      dom.maneuverList.replaceChildren(tr);
+      return;
+    }
+    const rows = list.map((m, i) => {
+      const tr = document.createElement("tr");
+      tr.tabIndex = 0;
+      tr.dataset.i = String(i);
+      tr.title = `Seek to M${i + 1}`;
+      tr.innerHTML =
+        `<td>M${i + 1}</td>` +
+        `<td>${fmtClock(m.t)}</td>` +
+        `<td>${escapeHtml(MANEUVER_LABEL[m.kind] || m.kind)}</td>` +
+        `<td class="num">${fmtSigned(m.angle, 0, "°")}</td>` +
+        `<td>${escapeHtml(DIR_LABEL[m.dir] || m.dir || "—")}</td>`;
+      const go = () => {
+        pause();
+        seek(Math.max(0, m.ta - 0.3));
+      };
+      tr.addEventListener("click", go);
+      tr.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          go();
         }
       });
+      return tr;
+    });
+    dom.maneuverList.replaceChildren(...rows);
+  }
+
+  function highlightManeuvers(t) {
+    if (!S.maneuvers.length) return;
+    let key = "";
+    const states = S.maneuvers.map((m) => {
+      const s = t >= m.ta - 0.3 && t <= m.tb + 0.3 ? "c" : t > m.tb + 0.3 ? "p" : "f";
+      key += s;
+      return s;
+    });
+    if (key === S.manState) return;
+    S.manState = key;
+    dom.maneuverList.querySelectorAll("tr[data-i]").forEach((tr) => {
+      const s = states[Number(tr.dataset.i)];
+      tr.classList.toggle("current", s === "c");
+      tr.classList.toggle("passed", s === "p");
+    });
+  }
+
+  function renderCutoff() {
+    const res = S.result;
+    if (!res) {
+      dom.cutoffBadge.textContent = "—";
+      setValueClass(dom.cutoffBadge, null);
+      dom.cutoffSafe.style.width = "100%";
+      dom.cutoffExposed.style.width = "0%";
+      dom.cutoffPin.classList.add("hidden");
+      dom.cutoffPlayhead.style.left = "0%";
+      dom.cutoffCaption.textContent = `Time at which the posterior collapses to a unique location (spread ≤ ${CUTOFF_SPREAD_M} m).`;
+      return;
+    }
+    const dur = Math.max(S.duration, 0.1);
+    if (S.cutoffT === null) {
+      dom.cutoffSafe.style.width = "100%";
+      dom.cutoffExposed.style.width = "0%";
+      dom.cutoffPin.classList.add("hidden");
+      if (S.statusKey === "OUT_OF_MAP") {
+        dom.cutoffBadge.textContent = "NO COLLAPSE";
+        dom.cutoffCaption.textContent = "Out of map — no unique location was established on the active region.";
+      } else {
+        dom.cutoffBadge.textContent = "NOT REACHED";
+        dom.cutoffCaption.textContent = `Spread never held below ${CUTOFF_SPREAD_M} m — the clip stayed geometrically ambiguous throughout.`;
+      }
+      setValueClass(dom.cutoffBadge, "v-good");
+      return;
+    }
+    const pct = clamp((S.cutoffT / dur) * 100, 0, 100);
+    dom.cutoffSafe.style.width = `${pct.toFixed(2)}%`;
+    dom.cutoffExposed.style.width = `${(100 - pct).toFixed(2)}%`;
+    dom.cutoffPin.style.left = `${pct.toFixed(2)}%`;
+    dom.cutoffPin.classList.remove("hidden");
+    const step = isNum(res.anonymity_cutoff_step) ? ` · STEP ${res.anonymity_cutoff_step}` : "";
+    dom.cutoffBadge.textContent = `${fmtClock(S.cutoffT)}${step}`;
+    setValueClass(dom.cutoffBadge, "v-warn");
+    dom.cutoffCaption.textContent = `Unique after ${fmtClock(S.cutoffT)} (${pct.toFixed(0)}% of clip). Footage before this instant does not single out a location at ≤ ${CUTOFF_SPREAD_M} m.`;
+  }
+
+  function renderTicks() {
+    const dur = Math.max(S.duration, 0.1);
+    const nodes = [];
+    S.maneuvers.forEach((m) => {
+      const el = document.createElement("span");
+      el.className = "pb-tick";
+      el.style.left = `${clamp((m.t / dur) * 100, 0, 100).toFixed(2)}%`;
+      nodes.push(el);
+    });
+    if (S.cutoffT !== null) {
+      const el = document.createElement("span");
+      el.className = "pb-tick tk-cutoff";
+      el.style.left = `${clamp((S.cutoffT / dur) * 100, 0, 100).toFixed(2)}%`;
+      el.title = "Anonymity cutoff";
+      nodes.push(el);
+    }
+    dom.scrubberTicks.replaceChildren(...nodes);
+  }
+
+  function renderReplaySourceControls() {
+    const has = Boolean(S.result);
+    const live = isLive();
+    const hasTimed = candidates().some((c) => Array.isArray(c.timed_points) && c.timed_points.length);
+    const mapBtn = dom.replaySourceGroup.querySelector('[data-source="map"]');
+    const causalBtn = dom.replaySourceGroup.querySelector('[data-source="causal"]');
+    mapBtn.disabled = !has || live || !hasTimed;
+    mapBtn.title = live
+      ? "Unavailable for LIVE runs — strict causality"
+      : !hasTimed && has
+      ? "No reconstructed route available"
+      : "Final smoothed MAP reconstruction (uses the full clip)";
+    causalBtn.disabled = !has;
+    setSeg(dom.replaySourceGroup, "source", has ? effectiveSource() : "map");
+  }
+
+  // ------------------------------------------------------------------------
+  // Playback
+  // ------------------------------------------------------------------------
+  function setSpeed(v) {
+    S.speed = Number(v) || 1;
+    setSeg(dom.speedGroup, "speed", String(S.speed));
+    if (S.hasVideo) dom.syncedVideo.playbackRate = clamp(S.speed, 0.25, 16);
+  }
+
+  function setPlayIcon(playing) {
+    dom.playIcon.setAttribute("href", playing ? "#i-pause" : "#i-play");
+    dom.playBtn.classList.toggle("is-playing", playing);
+    dom.playBtn.setAttribute("aria-label", playing ? "Pause" : "Play");
+  }
+
+  function play() {
+    if (!S.result) return;
+    if (S.t >= S.duration - 1e-3) seek(0);
+    S.playing = true;
+    S.lastTs = null;
+    setPlayIcon(true);
+    const v = dom.syncedVideo;
+    if (S.hasVideo && v.getAttribute("src")) {
+      v.playbackRate = clamp(S.speed, 0.25, 16);
+      const vd = Number.isFinite(v.duration) ? v.duration : Infinity;
+      if (S.t < vd - 0.05) v.play().catch(() => {});
+    }
+    cancelAnimationFrame(S.rafId);
+    S.rafId = requestAnimationFrame(loop);
+  }
+
+  function pause() {
+    S.playing = false;
+    S.lastTs = null;
+    cancelAnimationFrame(S.rafId);
+    S.rafId = null;
+    setPlayIcon(false);
+    if (S.hasVideo && !dom.syncedVideo.paused) dom.syncedVideo.pause();
+  }
+
+  function togglePlay() {
+    if (!S.result) return;
+    if (S.playing) pause();
+    else play();
+  }
+
+  function seek(t) {
+    if (!S.result) return;
+    S.t = clamp(Number(t) || 0, 0, S.duration);
+    const v = dom.syncedVideo;
+    if (S.hasVideo && v.readyState >= 1 && Number.isFinite(v.duration)) {
+      try {
+        v.currentTime = Math.min(S.t, v.duration);
+      } catch {
+        /* ignore */
+      }
+    }
+    S.lastTs = null;
+    frame(S.t, true);
+  }
+
+  function loop(ts) {
+    if (!S.playing) return;
+    const v = dom.syncedVideo;
+    const videoDriving = S.hasVideo && !v.paused && !v.ended;
+    if (videoDriving) {
+      S.t = Math.min(v.currentTime, S.duration);
+    } else if (S.lastTs !== null) {
+      S.t = Math.min(S.duration, S.t + Math.min(0.1, (ts - S.lastTs) / 1000) * S.speed);
+    }
+    S.lastTs = ts;
+
+    if (S.t >= S.duration - 1e-4) {
+      S.t = S.duration;
+      frame(S.t, true);
+      pause();
+      onPlaybackEnd();
+      return;
+    }
+    frame(S.t, false);
+    S.rafId = requestAnimationFrame(loop);
+  }
+
+  function onPlaybackEnd() {
+    const c = selectedCandidate();
+    if (c && Array.isArray(c.geojson_coords) && c.geojson_coords.length >= 2) fitCandidate(c.rank);
+  }
+
+  function snapIndexAt(t) {
+    const ts = S.snapTimes;
+    if (!ts.length || t < ts[0] - 1e-6) return -1;
+    let lo = 0;
+    let hi = ts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (ts[mid] <= t + 1e-6) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo;
+  }
+
+  function stepSnapshot(dir) {
+    if (!S.result) return;
+    pause();
+    const ts = S.snapTimes;
+    if (!ts.length) {
+      seek(S.t + dir * 1);
+      return;
+    }
+    const idx = snapIndexAt(S.t);
+    let target;
+    if (dir > 0) {
+      const next = ts.find((x) => x > S.t + 1e-3);
+      target = next === undefined ? S.duration : next;
+    } else {
+      const cur = idx >= 0 ? ts[idx] : 0;
+      target = S.t - cur > 0.05 ? cur : idx > 0 ? ts[idx - 1] : 0;
+    }
+    seek(target);
+  }
+
+  // Causal pose: STRICTLY from snapshot i (last snapshot with time_sec <= t). No look-ahead,
+  // no interpolation toward snapshot i+1, never derived from retrospective timed_points.
+  function causalPose(snap) {
+    if (!snap || !isNum(snap.best_lat) || !isNum(snap.best_lon)) return null;
+    return {
+      lat: Number(snap.best_lat),
+      lon: Number(snap.best_lon),
+      hdg: isNum(snap.best_heading_deg) ? Number(snap.best_heading_deg) : null,
+      street: snap.best_street || "",
+      conf: snap.local_confidence_pct,
+      spread: snap.spread_m,
+      pinned: Boolean(snap.is_pinpointed),
+      state: snap.is_pinpointed ? "lock" : "track",
+    };
+  }
+
+  function causalTrail(idx) {
+    if (idx === S.causalTrailIdx) return S.causalTrail;
+    const out = [];
+    for (let i = 0; i <= idx && i < S.snaps.length; i += 1) {
+      const s = S.snaps[i];
+      if (isNum(s.best_lat) && isNum(s.best_lon)) out.push([Number(s.best_lon), Number(s.best_lat)]);
+    }
+    S.causalTrailIdx = idx;
+    S.causalTrail = out;
+    return out;
+  }
+
+  // MAP pose: final reconstruction along the selected candidate (offline / fixed-lag only).
+  function mapPose(t) {
+    const c = selectedCandidate();
+    const tp = c && Array.isArray(c.timed_points) ? c.timed_points : null;
+    if (!tp || !tp.length) return null;
+    const mk = (p, extra) => ({
+      lat: Number(p.lat),
+      lon: Number(p.lon),
+      hdg: isNum(p.hdg) ? Number(p.hdg) : null,
+      street: p.street || "",
+      conf: c.confidence_pct,
+      spread: null,
+      pinned: false,
+      state: finalMeta().beacon,
+      ...extra,
+    });
+    const last = tp.length - 1;
+    if (t <= tp[0].t) return { pose: mk(tp[0]), trail: [[tp[0].lon, tp[0].lat]] };
+    if (t >= tp[last].t) return { pose: mk(tp[last]), trail: tp.map((p) => [p.lon, p.lat]) };
+    let lo = 0;
+    let hi = last;
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1;
+      if (tp[mid].t <= t) lo = mid;
+      else hi = mid;
+    }
+    const a = tp[lo];
+    const b = tp[hi];
+    const f = clamp((t - a.t) / Math.max(b.t - a.t, 1e-6), 0, 1);
+    const lon = a.lon + (b.lon - a.lon) * f;
+    const lat = a.lat + (b.lat - a.lat) * f;
+    let hdg = null;
+    if (isNum(a.hdg) && isNum(b.hdg)) {
+      const dh = ((((b.hdg - a.hdg + 540) % 360) + 360) % 360) - 180;
+      hdg = (((a.hdg + dh * f) % 360) + 360) % 360;
+    }
+    const trail = [];
+    for (let i = 0; i <= lo; i += 1) trail.push([tp[i].lon, tp[i].lat]);
+    trail.push([lon, lat]);
+    return {
+      pose: mk(a, { lat, lon, hdg, street: f < 0.5 ? a.street || b.street || "" : b.street || a.street || "" }),
+      trail,
+    };
+  }
+
+  function spreadClass(m) {
+    if (!isNum(m)) return "";
+    if (m <= CUTOFF_SPREAD_M) return "v-good";
+    if (m <= 650) return "v-warn";
+    return "";
+  }
+
+  function frame(t, force) {
+    const res = S.result;
+    if (!res) return;
+    const dur = Math.max(S.duration, 0.1);
+    const frac = clamp(t / dur, 0, 1);
+
+    dom.scrubber.value = String(Math.round(frac * 1000));
+    dom.playbackTime.textContent = `${fmtClock(t)} / ${fmtClock(dur)}`;
+    dom.cutoffPlayhead.style.left = `${(frac * 100).toFixed(2)}%`;
+    if (S.hasVideo) dom.videoTimestamp.textContent = fmtClock(t);
+
+    const idx = snapIndexAt(t);
+    const snap = idx >= 0 ? S.snaps[idx] : null;
+    const nSteps = isNum(res.n_steps) ? res.n_steps : "—";
+    dom.playbackStep.textContent = snap ? `STEP ${snap.step} / ${nSteps}` : `STEP — / ${nSteps}`;
+    dom.pbSpread.textContent = snap ? fmtMeters(snap.spread_m) : "—";
+    dom.pbSpread.className = `mono ${snap ? spreadClass(snap.spread_m) : ""}`.trim();
+    dom.pbEss.textContent = snap && isNum(snap.ess) ? fmtInt(snap.ess) : "—";
+
+    if (force || idx !== S.lastSnapIdx) {
+      S.lastSnapIdx = idx;
+      renderParticles(snap);
     }
 
-    // 4. Start dot & glowing live vehicle head
-    const [sx, sy] = toPx(ghostPts[0].x, ghostPts[0].y);
-    ctx.beginPath();
-    ctx.arc(sx, sy, 3.2, 0, Math.PI * 2);
-    ctx.fillStyle = "#94a3b8";
-    ctx.fill();
+    const revealed = !isLive() || t >= S.duration - 1e-3;
+    if (revealed !== S.revealed) {
+      S.revealed = revealed;
+      S.lastPoseKey = "";
+      renderRoutes();
+      applyLayerVisibility();
+    }
 
-    const [hx, hy] = toPx(headPt.x, headPt.y);
-    ctx.beginPath();
-    ctx.arc(hx, hy, 8, 0, Math.PI * 2);
-    ctx.fillStyle = "rgba(16, 185, 129, 0.25)";
-    ctx.fill();
+    const source = effectiveSource();
+    let pose = null;
+    let trail = null;
+    if (source === "causal") {
+      pose = causalPose(snap);
+      trail = causalTrail(idx);
+    } else {
+      const r = mapPose(t);
+      if (r) {
+        pose = r.pose;
+        trail = r.trail;
+      }
+    }
+    const atEndLive = isLive() && revealed;
+    const beaconState = pose ? (atEndLive ? finalMeta().beacon : pose.state) : null;
 
+    // Causal pose only changes at snapshot boundaries: skip redundant source updates.
+    const poseKey = source === "causal" ? `c${idx}|${beaconState}|${S.selectedRank}` : "";
+    if (force || !poseKey || poseKey !== S.lastPoseKey) {
+      S.lastPoseKey = poseKey;
+      renderBeacon(pose, beaconState, source);
+      renderTrail(trail, source);
+    }
+
+    updateHud(t, pose, source, snap, atEndLive);
+    followPose(pose);
+    drawOdometry(t);
+    highlightManeuvers(t);
+  }
+
+  function updateHud(t, pose, source, snap, atEndLive) {
+    const res = S.result;
+    const fm = finalMeta();
+    let cls;
+    let label;
+    let conf;
+    let srcLabel;
+    if (source === "causal") {
+      srcLabel = isLive()
+        ? "LIVE · STRICT CAUSAL ESTIMATE"
+        : S.mode === "fixed_lag"
+        ? "FORWARD FILTER · FIXED-LAG RUN"
+        : "FORWARD FILTER · OFFLINE RUN";
+      if (atEndLive) {
+        cls = fm.cls;
+        label = fm.label;
+        conf = S.statusKey === "OUT_OF_MAP" ? "—" : fmtPct(res.top_confidence_pct);
+        srcLabel = "LIVE · FINAL CAUSAL POSTERIOR";
+      } else if (!pose) {
+        cls = "st-searching";
+        label = "SEARCHING";
+        conf = "—";
+      } else if (pose.pinned) {
+        cls = "st-lock";
+        label = "CAUSAL LOCK";
+        conf = fmtPct(pose.conf);
+      } else {
+        cls = "st-road";
+        label = "TRACKING";
+        conf = fmtPct(pose.conf);
+      }
+    } else {
+      srcLabel = S.mode === "fixed_lag" ? "FIXED-LAG RECONSTRUCTION" : "FINAL MAP RECONSTRUCTION";
+      cls = fm.cls;
+      label = fm.label;
+      const c = selectedCandidate();
+      conf = c ? `#${c.rank} · ${fmtPct(c.confidence_pct)}` : "—";
+    }
+    setStateClass(dom.mapHud, cls);
+    dom.hudState.textContent = label;
+    dom.hudConf.textContent = conf;
+    dom.hudSource.textContent = `${srcLabel} · t ${fmtClock(t)}`;
+    dom.hudSource.classList.toggle("src-causal", source === "causal");
+
+    if (pose) {
+      const hdg = fmtHeading(pose.hdg);
+      dom.hudCoords.textContent = hdg ? `${fmtLatLon(pose.lat, pose.lon)}  ${hdg}` : fmtLatLon(pose.lat, pose.lon);
+      dom.hudStreet.textContent = pose.street || "Unnamed road";
+    } else {
+      dom.hudCoords.textContent = "No position estimate";
+      dom.hudStreet.textContent =
+        S.statusKey === "OUT_OF_MAP" && (source === "map" || atEndLive)
+          ? "Trajectory not matched to the active map"
+          : "Awaiting anchor maneuver";
+    }
+    if (source === "causal") {
+      dom.hudSpread.textContent = snap
+        ? `spread ${fmtMeters(snap.spread_m)} · ESS ${fmtInt(snap.ess)} · step ${snap.step}`
+        : "before first filter snapshot";
+    } else {
+      dom.hudSpread.textContent = `filter spread ${snap ? fmtMeters(snap.spread_m) : "—"} · ${MODE_SHORT[S.mode]}`;
+    }
+  }
+
+  function followPose(pose) {
+    if (!pose || !dom.lyrFollow.checked || !S.mapReady || !S.playing) return;
+    const now = performance.now();
+    if (now - S.lastFollowTs < 250) return;
+    S.lastFollowTs = now;
+    S.map.easeTo({
+      center: [pose.lon, pose.lat],
+      zoom: Math.max(S.map.getZoom(), 15),
+      duration: 300,
+      essential: true,
+    });
+  }
+
+  // ------------------------------------------------------------------------
+  // Relative odometry canvas (local ENU, millimetre grid)
+  // ------------------------------------------------------------------------
+  function niceStep(raw) {
+    if (!(raw > 0) || !Number.isFinite(raw)) return 10;
+    const pow = Math.pow(10, Math.floor(Math.log10(raw)));
+    const n = raw / pow;
+    const m = n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10;
+    return m * pow;
+  }
+
+  function ghostAt(t) {
+    const g = S.ghost;
+    if (!g.length) return null;
+    if (t <= g[0].t) return { ...g[0], i: 0 };
+    const last = g.length - 1;
+    if (t >= g[last].t) return { ...g[last], i: last };
+    let lo = 0;
+    let hi = last;
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1;
+      if (g[mid].t <= t) lo = mid;
+      else hi = mid;
+    }
+    const a = g[lo];
+    const b = g[hi];
+    const f = clamp((t - a.t) / Math.max(b.t - a.t, 1e-6), 0, 1);
+    return {
+      t,
+      x: a.x + (b.x - a.x) * f,
+      y: a.y + (b.y - a.y) * f,
+      v: a.v + (b.v - a.v) * f,
+      w: a.w + (b.w - a.w) * f,
+      s: a.s + (b.s - a.s) * f,
+      i: lo,
+    };
+  }
+
+  function ghostDir(t) {
+    // LIVE: backward difference only (no look-ahead). Otherwise centred difference.
+    const causal = isLive() && !S.revealed;
+    const a = ghostAt(Math.max(0, t - (causal ? 1.0 : 0.5)));
+    const b = ghostAt(causal ? t : Math.min(S.duration, t + 0.5));
+    if (!a || !b) return null;
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    if (Math.hypot(dx, dy) < 0.3) return null;
+    return Math.atan2(dy, dx);
+  }
+
+  function resetOdoReadouts() {
+    dom.odoSpeed.textContent = "—";
+    dom.odoYaw.textContent = "—";
+    dom.odoDist.textContent = "—";
+    dom.odoHdg.textContent = "—";
+  }
+
+  function drawOdometry(t) {
+    const cv = dom.odoCanvas;
+    const stage = cv.parentElement;
+    const w = stage.clientWidth;
+    const h = stage.clientHeight;
+    if (w < 20 || h < 20) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const W = Math.round(w * dpr);
+    const H = Math.round(h * dpr);
+    if (cv.width !== W || cv.height !== H) {
+      cv.width = W;
+      cv.height = H;
+    }
+    const ctx = cv.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = "#0D1014";
+    ctx.fillRect(0, 0, w, h);
+
+    const pts = S.ghost;
+    const pad = 20;
+    const padTop = 28; // room for the readout strip
+    let scale = 1.5;
+    let ox = w / 2;
+    let oy = h / 2;
+    if (pts.length >= 2 && S.ghostBounds) {
+      const b = S.ghostBounds;
+      const spanX = Math.max(b.maxX - b.minX, 25);
+      const spanY = Math.max(b.maxY - b.minY, 25);
+      scale = Math.max(0.005, Math.min((w - 2 * pad) / spanX, (h - pad - padTop) / spanY));
+      const cx = (b.minX + b.maxX) / 2;
+      const cy = (b.minY + b.maxY) / 2;
+      ox = w / 2 - cx * scale;
+      oy = padTop + (h - pad - padTop) / 2 + cy * scale;
+    }
+    const X = (x) => ox + x * scale;
+    const Y = (y) => oy - y * scale;
+
+    // Millimetre grid: minor = major / 5
+    const major = niceStep(84 / scale);
+    const minor = major / 5;
+    const gridPass = (step, color) => {
+      const x0 = Math.floor((0 - ox) / scale / step) * step;
+      const x1 = (w - ox) / scale;
+      const y0 = Math.floor((oy - h) / scale / step) * step;
+      const y1 = oy / scale;
+      ctx.beginPath();
+      for (let gx = x0; gx <= x1; gx += step) {
+        const px = Math.round(X(gx)) + 0.5;
+        ctx.moveTo(px, 0);
+        ctx.lineTo(px, h);
+      }
+      for (let gy = y0; gy <= y1; gy += step) {
+        const py = Math.round(Y(gy)) + 0.5;
+        ctx.moveTo(0, py);
+        ctx.lineTo(w, py);
+      }
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    };
+    if (minor * scale >= 5) gridPass(minor, "#131820");
+    gridPass(major, "#1C232D");
+
+    // Axes through local origin (clip start)
+    const axX = Math.round(X(0)) + 0.5;
+    const axY = Math.round(Y(0)) + 0.5;
     ctx.beginPath();
-    ctx.arc(hx, hy, 4, 0, Math.PI * 2);
-    ctx.fillStyle = "#10b981";
-    ctx.strokeStyle = "#ecfdf5";
-    ctx.lineWidth = 1.3;
-    ctx.fill();
+    ctx.moveTo(0, axY);
+    ctx.lineTo(w, axY);
+    ctx.moveTo(axX, 0);
+    ctx.lineTo(axX, h);
+    ctx.strokeStyle = "#2A3341";
     ctx.stroke();
 
-    dom.ghostSpeedReadout.textContent = `${Number(headPt.speed || 0).toFixed(1)} m/s`;
-    ctx.restore();
-  }
-
-  function sampleGhostAtTime(ghostPts, tSec) {
-    if (!ghostPts || !ghostPts.length) return null;
-    if (tSec <= ghostPts[0].t) return ghostPts[0];
-    for (let i = 1; i < ghostPts.length; i += 1) {
-      if (ghostPts[i].t >= tSec) {
-        const p0 = ghostPts[i - 1];
-        const p1 = ghostPts[i];
-        const dt = Math.max(p1.t - p0.t, 1e-4);
-        const a = Math.max(0, Math.min(1, (tSec - p0.t) / dt));
-        return {
-          t: tSec,
-          x: p0.x + (p1.x - p0.x) * a,
-          y: p0.y + (p1.y - p0.y) * a,
-          speed: p0.speed + (p1.speed - p0.speed) * a,
-          yaw_deg_s: p0.yaw_deg_s + (p1.yaw_deg_s - p0.yaw_deg_s) * a,
-        };
-      }
+    ctx.font = '9.5px "JetBrains Mono", ui-monospace, monospace';
+    ctx.fillStyle = "#4C5563";
+    ctx.textBaseline = "alphabetic";
+    if (axY > 10 && axY < h - 4) {
+      ctx.textAlign = "right";
+      ctx.fillText("E", w - 5, axY - 4);
     }
-    return ghostPts[ghostPts.length - 1];
-  }
+    if (axX > 4 && axX < w - 12) {
+      ctx.textAlign = "left";
+      ctx.fillText("N", axX + 4, padTop + 6);
+    }
+    ctx.textAlign = "right";
+    ctx.fillText(`GRID ${fmtDist(major)}`, w - 6, h - 6);
 
-  function updateYawCompass(ghostPts, curTime) {
-    if (!ghostPts || ghostPts.length < 2) return;
-    const pt = sampleGhostAtTime(ghostPts, curTime);
-    const ptNext = sampleGhostAtTime(ghostPts, Math.min(curTime + 0.5, appState.durationSec));
-    const ptPrev = sampleGhostAtTime(ghostPts, Math.max(0, curTime - 0.5));
-
-    let relHdgDeg = 0;
-    if (ptPrev && ptNext) {
-      const dx = ptNext.x - ptPrev.x;
-      const dy = ptNext.y - ptPrev.y;
-      if (Math.hypot(dx, dy) > 0.25) {
-        // Initial ghost heading is +pi/2 (North/Up); convert math angle -> CSS clockwise rotation
-        const mathAngle = Math.atan2(dy, dx);
-        const deltaRad = mathAngle - Math.PI * 0.5;
-        // Positive deltaRad = LEFT (CCW), CSS rotate() is CW, so negate!
-        relHdgDeg = (-deltaRad * 180) / Math.PI;
-      }
+    if (pts.length < 2) {
+      ctx.fillStyle = "#4C5563";
+      ctx.textAlign = "center";
+      ctx.font = '10.5px "JetBrains Mono", ui-monospace, monospace';
+      ctx.fillText("NO TRAJECTORY", w / 2, h / 2 + 4);
+      resetOdoReadouts();
+      return;
     }
 
-    // Wrap into [-180, 180]
-    let wrapped = ((relHdgDeg + 180) % 360 + 360) % 360 - 180;
-    dom.compassNeedleGroup.setAttribute("transform", `rotate(${wrapped.toFixed(1)} 44 44)`);
+    // LIVE before end of clip: draw only motion observed up to t (no look-ahead).
+    const causalOnly = isLive() && !S.revealed;
 
-    const yawRate = Number(pt?.yaw_deg_s || 0);
-    const yawSign = yawRate > 0.5 ? "+" : "";
-    dom.compassYawVal.textContent = `${yawSign}${yawRate.toFixed(1)}°/s`;
-    dom.compassYawVal.className = `compass-yaw ${Math.abs(yawRate) >= 12 ? "val-amber" : "val-cyan"}`;
+    // Full reconstructed path
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    if (!causalOnly) {
+      ctx.beginPath();
+      pts.forEach((p, i) => (i ? ctx.lineTo(X(p.x), Y(p.y)) : ctx.moveTo(X(p.x), Y(p.y))));
+      ctx.strokeStyle = "#3A4556";
+      ctx.lineWidth = 1.25;
+      ctx.stroke();
+    }
 
-    // Display relative heading in standard signed turn convention (+LEFT / -RIGHT)
-    const displayHdg = Math.round(-wrapped);
-    const hdgSign = displayHdg > 0 ? "+" : "";
-    dom.compassHdgVal.textContent = `ΔHDG ${hdgSign}${displayHdg}°`;
+    // Traversed portion up to t
+    const g = ghostAt(t);
+    ctx.beginPath();
+    for (let i = 0; i <= g.i; i += 1) {
+      const p = pts[i];
+      if (i) ctx.lineTo(X(p.x), Y(p.y));
+      else ctx.moveTo(X(p.x), Y(p.y));
+    }
+    ctx.lineTo(X(g.x), Y(g.y));
+    ctx.strokeStyle = COLOR.blue2;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // Maneuver ticks
+    const labelEvery = S.maneuvers.length > 14 ? 2 : 1;
+    S.maneuvers.forEach((m, k) => {
+      if (causalOnly && t < m.t) return;
+      const p = ghostAt(m.t);
+      if (!p) return;
+      const dir = ghostDir(m.t);
+      const nx = dir === null ? 0 : -Math.sin(dir);
+      const ny = dir === null ? 1 : Math.cos(dir);
+      const px = X(p.x);
+      const py = Y(p.y);
+      const passed = t >= m.t;
+      ctx.beginPath();
+      ctx.moveTo(px - nx * 5, py + ny * 5);
+      ctx.lineTo(px + nx * 5, py - ny * 5);
+      ctx.strokeStyle = passed ? COLOR.amber : "#4C5563";
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      if (k % labelEvery === 0) {
+        ctx.fillStyle = passed ? "#C7A04A" : "#4C5563";
+        ctx.textAlign = "left";
+        ctx.font = '9px "JetBrains Mono", ui-monospace, monospace';
+        ctx.fillText(`M${k + 1}`, px + nx * 7 + 2, py - ny * 7 + 3);
+      }
+    });
+
+    // Anonymity cutoff location on path
+    if (S.cutoffT !== null && !(causalOnly && t < S.cutoffT)) {
+      const c = ghostAt(S.cutoffT);
+      if (c) {
+        ctx.beginPath();
+        ctx.arc(X(c.x), Y(c.y), 4.5, 0, Math.PI * 2);
+        ctx.strokeStyle = COLOR.amber;
+        ctx.lineWidth = 1.25;
+        ctx.stroke();
+      }
+    }
+
+    // Origin marker (hollow square)
+    const sx = X(pts[0].x);
+    const sy = Y(pts[0].y);
+    ctx.strokeStyle = COLOR.text;
+    ctx.lineWidth = 1.25;
+    ctx.strokeRect(Math.round(sx) - 3.5, Math.round(sy) - 3.5, 7, 7);
+
+    // Head marker + heading tick
+    const dirNow = ghostDir(t);
+    const hx = X(g.x);
+    const hy = Y(g.y);
+    if (dirNow !== null) {
+      ctx.beginPath();
+      ctx.moveTo(hx, hy);
+      ctx.lineTo(hx + Math.cos(dirNow) * 11, hy - Math.sin(dirNow) * 11);
+      ctx.strokeStyle = COLOR.text;
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+    }
+    ctx.beginPath();
+    ctx.arc(hx, hy, 3.5, 0, Math.PI * 2);
+    ctx.fillStyle = COLOR.blue2;
+    ctx.fill();
+    ctx.strokeStyle = COLOR.ink;
+    ctx.lineWidth = 1.25;
+    ctx.stroke();
+
+    // Scale bar
+    const barM = niceStep(64 / scale);
+    const barPx = barM * scale;
+    const bx = 10;
+    const by = h - 10;
+    ctx.beginPath();
+    ctx.moveTo(bx + 0.5, by - 4);
+    ctx.lineTo(bx + 0.5, by + 0.5);
+    ctx.lineTo(bx + barPx + 0.5, by + 0.5);
+    ctx.lineTo(bx + barPx + 0.5, by - 4);
+    ctx.strokeStyle = "#A4AEBB";
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.fillStyle = "#A4AEBB";
+    ctx.textAlign = "left";
+    ctx.font = '9.5px "JetBrains Mono", ui-monospace, monospace';
+    ctx.fillText(fmtDist(barM), bx + barPx + 6, by + 1);
+
+    // Readouts
+    dom.odoSpeed.textContent = `${g.v.toFixed(1)} m/s`;
+    dom.odoYaw.textContent = fmtSigned(g.w, 1, " °/s");
+    dom.odoDist.textContent = fmtMeters(g.s);
+    if (dirNow !== null) {
+      let rel = ((dirNow - S.heading0) * 180) / Math.PI;
+      rel = ((((rel + 180) % 360) + 360) % 360) - 180;
+      S.lastRelHdg = rel;
+    }
+    dom.odoHdg.textContent = fmtSigned(S.lastRelHdg, 0, "°");
   }
 
-  // --------------------------------------------------------------------------
-  // Mode Switching & Event Wiring
-  // --------------------------------------------------------------------------
-  function switchMode(mode) {
-    const isVideo = mode === "video";
-    dom.tabVideoBtn.classList.toggle("active", isVideo);
-    dom.tabVideoBtn.setAttribute("aria-selected", String(isVideo));
-    dom.tabStressBtn.classList.toggle("active", !isVideo);
-    dom.tabStressBtn.setAttribute("aria-selected", String(!isVideo));
-    dom.paneVideo.classList.toggle("hidden", !isVideo);
-    dom.paneStress.classList.toggle("hidden", isVideo);
+  // ------------------------------------------------------------------------
+  // Map
+  // ------------------------------------------------------------------------
+  const fc = (features = []) => ({ type: "FeatureCollection", features });
+  const pointF = (coords, props = {}) => ({ type: "Feature", geometry: { type: "Point", coordinates: coords }, properties: props });
+  const lineF = (coords, props = {}) => ({ type: "Feature", geometry: { type: "LineString", coordinates: coords }, properties: props });
+
+  function circleF(lat, lon, radiusM, props = {}, n = 72) {
+    const dLat = radiusM / 111320;
+    const dLon = radiusM / (111320 * Math.max(Math.cos((lat * Math.PI) / 180), 0.05));
+    const ring = [];
+    for (let i = 0; i <= n; i += 1) {
+      const a = (2 * Math.PI * i) / n;
+      ring.push([lon + dLon * Math.cos(a), clamp(lat + dLat * Math.sin(a), -89.9, 89.9)]);
+    }
+    return { type: "Feature", geometry: { type: "Polygon", coordinates: [ring] }, properties: props };
   }
 
-  function handleSelectedVideoFile(file) {
-    if (!file) return;
-    appState.selectedVideoFile = file;
-    dom.videoDropzone.classList.add("has-file");
-    dom.dropzoneTitle.textContent = file.name;
-    dom.dropzoneSub.textContent = `${formatBytes(file.size)} · ready to geolocate`;
-    dom.locateVideoBtn.disabled = false;
-    showNotice(dom.videoNotice, "");
+  function setData(id, data) {
+    if (!S.mapReady) return;
+    const src = S.map.getSource(id);
+    if (src) src.setData(data || fc());
+  }
+
+  function buildGraticule() {
+    const features = [];
+    for (let lon = -180; lon <= 180; lon += 10) {
+      features.push(lineF([[lon, -85], [lon, 0], [lon, 85]], { major: lon % 30 === 0 }));
+    }
+    for (let lat = -80; lat <= 80; lat += 10) {
+      const coords = [];
+      for (let lon = -180; lon <= 180; lon += 30) coords.push([lon, lat]);
+      features.push(lineF(coords, { major: lat % 30 === 0 }));
+    }
+    return fc(features);
+  }
+
+  function buildStyle() {
+    return {
+      version: 8,
+      sources: {
+        graticule: { type: "geojson", data: buildGraticule() },
+        basemap: {
+          type: "raster",
+          tiles: ["a", "b", "c", "d"].map((s) => `https://${s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}@2x.png`),
+          tileSize: 256,
+          maxzoom: 20,
+          attribution:
+            '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/attributions" target="_blank" rel="noopener">CARTO</a>',
+        },
+      },
+      layers: [
+        { id: "bg", type: "background", paint: { "background-color": COLOR.ink } },
+        {
+          id: "graticule-minor",
+          type: "line",
+          source: "graticule",
+          filter: ["!=", ["get", "major"], true],
+          paint: { "line-color": "#171C23", "line-width": 1 },
+        },
+        {
+          id: "graticule-major",
+          type: "line",
+          source: "graticule",
+          filter: ["==", ["get", "major"], true],
+          paint: { "line-color": "#262D38", "line-width": 1 },
+        },
+        { id: "basemap", type: "raster", source: "basemap", paint: { "raster-fade-duration": 0 } },
+      ],
+    };
+  }
+
+  function vehicleImage(fill) {
+    const s = 48;
+    const c = document.createElement("canvas");
+    c.width = s;
+    c.height = s;
+    const ctx = c.getContext("2d");
+    ctx.translate(s / 2, s / 2);
+    ctx.beginPath();
+    ctx.moveTo(0, -17);
+    ctx.lineTo(12, 14);
+    ctx.lineTo(0, 7);
+    ctx.lineTo(-12, 14);
+    ctx.closePath();
+    ctx.lineJoin = "round";
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = COLOR.ink;
+    ctx.stroke();
+    ctx.fillStyle = fill;
+    ctx.fill();
+    return ctx.getImageData(0, 0, s, s);
+  }
+
+  function addOverlayLayers(map) {
+    Object.entries(STATE_COLOR).forEach(([k, color]) => {
+      const id = `veh-${k}`;
+      if (!map.hasImage(id)) map.addImage(id, vehicleImage(color), { pixelRatio: 2 });
+    });
+
+    ["area", "pick", "alt", "gt", "sel", "trail", "particles", "unc", "markers", "beacon"].forEach((id) => {
+      if (!map.getSource(id)) map.addSource(id, { type: "geojson", data: fc() });
+    });
+
+    const round = { "line-cap": "round", "line-join": "round" };
+    const stateColor = [
+      "match",
+      ["get", "state"],
+      "lock",
+      STATE_COLOR.lock,
+      "sym",
+      STATE_COLOR.sym,
+      "out",
+      STATE_COLOR.out,
+      "search",
+      STATE_COLOR.search,
+      STATE_COLOR.track,
+    ];
+
+    const layers = [
+      { id: "area-fill", type: "fill", source: "area", paint: { "fill-color": COLOR.blue, "fill-opacity": 0.035 } },
+      {
+        id: "area-line",
+        type: "line",
+        source: "area",
+        paint: { "line-color": COLOR.blue2, "line-opacity": 0.6, "line-width": 1, "line-dasharray": [3, 2] },
+      },
+      {
+        id: "pick-fill",
+        type: "fill",
+        source: "pick",
+        filter: ["==", ["get", "kind"], "radius"],
+        paint: { "fill-color": COLOR.amber, "fill-opacity": 0.06 },
+      },
+      {
+        id: "pick-line",
+        type: "line",
+        source: "pick",
+        filter: ["==", ["get", "kind"], "radius"],
+        paint: { "line-color": COLOR.amber, "line-opacity": 0.85, "line-width": 1, "line-dasharray": [2, 2] },
+      },
+      {
+        id: "alt-line",
+        type: "line",
+        source: "alt",
+        filter: ["!=", ["get", "sym"], true],
+        layout: round,
+        paint: { "line-color": "#7D8AA0", "line-width": 2, "line-opacity": 0.8 },
+      },
+      {
+        id: "alt-sym",
+        type: "line",
+        source: "alt",
+        filter: ["==", ["get", "sym"], true],
+        layout: round,
+        paint: { "line-color": COLOR.amber, "line-width": 2.5, "line-opacity": 0.95 },
+      },
+      {
+        id: "gt-line",
+        type: "line",
+        source: "gt",
+        filter: ["==", ["geometry-type"], "LineString"],
+        layout: { "line-join": "round" },
+        paint: { "line-color": COLOR.gt, "line-width": 2, "line-opacity": 0.9, "line-dasharray": [2, 1.5] },
+      },
+      {
+        id: "sel-casing",
+        type: "line",
+        source: "sel",
+        layout: round,
+        paint: { "line-color": COLOR.ink, "line-width": 6.5, "line-opacity": 0.85 },
+      },
+      {
+        id: "sel-line",
+        type: "line",
+        source: "sel",
+        layout: round,
+        paint: { "line-color": COLOR.blue2, "line-width": 3, "line-opacity": 0.6 },
+      },
+      {
+        id: "particles",
+        type: "circle",
+        source: "particles",
+        paint: {
+          "circle-radius": ["interpolate", ["linear"], ["zoom"], 4, 1.2, 12, 2, 16, 3],
+          "circle-color": COLOR.blue2,
+          "circle-opacity": 0.6,
+        },
+      },
+      { id: "unc-fill", type: "fill", source: "unc", paint: { "fill-color": stateColor, "fill-opacity": 0.07 } },
+      {
+        id: "unc-line",
+        type: "line",
+        source: "unc",
+        paint: { "line-color": stateColor, "line-opacity": 0.75, "line-width": 1, "line-dasharray": [2, 2] },
+      },
+      {
+        id: "trail-map",
+        type: "line",
+        source: "trail",
+        filter: ["==", ["get", "kind"], "map"],
+        layout: round,
+        paint: { "line-color": COLOR.blue2, "line-width": 4 },
+      },
+      {
+        id: "trail-causal",
+        type: "line",
+        source: "trail",
+        filter: ["==", ["get", "kind"], "causal"],
+        layout: round,
+        paint: { "line-color": COLOR.text, "line-width": 1.25, "line-opacity": 0.75 },
+      },
+      {
+        id: "trail-causal-pts",
+        type: "circle",
+        source: "trail",
+        filter: ["==", ["get", "kind"], "causal-pt"],
+        paint: { "circle-radius": 2, "circle-color": COLOR.text, "circle-opacity": 0.85 },
+      },
+      {
+        id: "gt-end",
+        type: "circle",
+        source: "gt",
+        filter: ["==", ["geometry-type"], "Point"],
+        paint: { "circle-radius": 4.5, "circle-color": COLOR.gt, "circle-stroke-color": COLOR.ink, "circle-stroke-width": 1.5 },
+      },
+      {
+        id: "markers",
+        type: "circle",
+        source: "markers",
+        paint: {
+          "circle-radius": 4.5,
+          "circle-color": ["case", ["==", ["get", "kind"], "start"], COLOR.ink, ["coalesce", ["get", "color"], COLOR.blue2]],
+          "circle-stroke-color": ["case", ["==", ["get", "kind"], "start"], COLOR.text, COLOR.ink],
+          "circle-stroke-width": 1.5,
+        },
+      },
+      {
+        id: "pick-pt",
+        type: "circle",
+        source: "pick",
+        filter: ["==", ["get", "kind"], "pin"],
+        paint: { "circle-radius": 5, "circle-color": COLOR.ink, "circle-stroke-color": COLOR.amber, "circle-stroke-width": 2 },
+      },
+      {
+        id: "beacon",
+        type: "symbol",
+        source: "beacon",
+        layout: {
+          "icon-image": ["concat", "veh-", ["get", "state"]],
+          "icon-rotate": ["get", "heading"],
+          "icon-rotation-alignment": "map",
+          "icon-allow-overlap": true,
+          "icon-ignore-placement": true,
+        },
+      },
+    ];
+    layers.forEach((l) => {
+      if (!map.getLayer(l.id)) map.addLayer(l);
+    });
+  }
+
+  function initMap() {
+    if (typeof maplibregl === "undefined") {
+      dom.basemapNote.textContent = "Map library failed to load — viewport unavailable";
+      dom.basemapNote.classList.remove("hidden");
+      return;
+    }
+    const map = new maplibregl.Map({
+      container: dom.mapEl,
+      style: buildStyle(),
+      center: WORLD_VIEW.center,
+      zoom: WORLD_VIEW.zoom,
+      attributionControl: false,
+      dragRotate: false,
+      pitchWithRotate: false,
+      touchPitch: false,
+      maxPitch: 0,
+      fadeDuration: 0,
+    });
+    map.touchZoomRotate.disableRotation();
+    map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "bottom-left");
+    map.addControl(new maplibregl.ScaleControl({ maxWidth: 96, unit: "metric" }), "bottom-left");
+    map.addControl(new maplibregl.AttributionControl({ compact: true }), "bottom-right");
+
+    map.on("load", () => {
+      S.mapReady = true;
+      addOverlayLayers(map);
+      renderArea();
+      renderPick();
+      if (S.result) {
+        renderRoutes();
+        S.lastSnapIdx = -2;
+        S.lastPoseKey = "";
+        frame(S.t, true);
+      }
+      applyLayerVisibility();
+      if (S.activeMap) fitActiveMap(false);
+      updateCursor(null);
+    });
+
+    map.on("error", (e) => {
+      const err = e && e.error ? e.error : {};
+      const blob = `${err.message || ""} ${err.url || ""}`;
+      if (e.sourceId === "basemap" || /cartocdn/.test(blob)) {
+        S.basemapErrors += 1;
+        if (!S.basemapOk && S.basemapErrors >= 3) dom.basemapNote.classList.remove("hidden");
+      } else if (err.message) {
+        console.warn("[map]", err.message);
+      }
+    });
+
+    map.on("data", (e) => {
+      if (!S.basemapOk && e.sourceId === "basemap" && e.tile) {
+        S.basemapOk = true;
+        dom.basemapNote.classList.add("hidden");
+      }
+    });
+
+    map.on("click", onMapClick);
+    map.on("mousemove", (e) => updateCursor(e.lngLat));
+    map.on("mouseout", () => updateCursor(null));
+    map.on("zoomend", () => updateCursor(null, true));
+
+    S.map = map;
+
+    setTimeout(() => {
+      if (!S.basemapOk && S.mapReady) dom.basemapNote.classList.remove("hidden");
+    }, 9000);
+  }
+
+  let lastCursorLL = null;
+  function updateCursor(ll, keep) {
+    if (!S.map) return;
+    if (ll) lastCursorLL = ll;
+    else if (!keep) lastCursorLL = null;
+    const z = `z ${S.map.getZoom().toFixed(1)}`;
+    if (lastCursorLL) {
+      const w = lastCursorLL.wrap ? lastCursorLL.wrap() : lastCursorLL;
+      dom.cursorReadout.textContent = `${fmtLatLon(w.lat, w.lng)} · ${z}`;
+    } else {
+      dom.cursorReadout.textContent = z;
+    }
+  }
+
+  function validBbox(bb) {
+    return (
+      Array.isArray(bb) &&
+      bb.length === 4 &&
+      bb.every((v) => isNum(v)) &&
+      !(Number(bb[0]) === 0 && Number(bb[1]) === 0 && Number(bb[2]) === 0 && Number(bb[3]) === 0) &&
+      Number(bb[2]) >= Number(bb[0]) &&
+      Number(bb[3]) >= Number(bb[1])
+    );
+  }
+
+  function renderArea() {
+    if (!S.mapReady) return;
+    const bb = S.activeMap?.bbox;
+    if (!validBbox(bb)) {
+      setData("area", fc());
+      return;
+    }
+    const [s, w, n, e] = bb.map(Number);
+    setData(
+      "area",
+      fc([
+        {
+          type: "Feature",
+          geometry: { type: "Polygon", coordinates: [[[w, s], [e, s], [e, n], [w, n], [w, s]]] },
+          properties: { name: S.activeMap.name || "" },
+        },
+      ])
+    );
+  }
+
+  function renderPick() {
+    if (!S.mapReady) return;
+    if (!S.pick) {
+      setData("pick", fc());
+      return;
+    }
+    const { lat, lon } = S.pick;
+    setData("pick", fc([circleF(lat, lon, currentRadius() * 1000, { kind: "radius" }), pointF([lon, lat], { kind: "pin" })]));
+  }
+
+  function routeColor(sel) {
+    if (!sel) return COLOR.blue2;
+    if (S.symRanks.has(sel.rank)) return COLOR.amber;
+    if (S.statusKey === "PINPOINT_LOCK") return COLOR.green;
+    if (S.statusKey === "OUT_OF_MAP") return COLOR.red;
+    return COLOR.blue2;
+  }
+
+  function renderRoutes() {
+    if (!S.mapReady) return;
+    const res = S.result;
+    if (!res) {
+      ["alt", "sel", "markers", "gt"].forEach((id) => setData(id, fc()));
+      return;
+    }
+    const cands = candidates();
+    const sel = selectedCandidate();
+    const alt = cands
+      .filter((c) => c !== sel && Array.isArray(c.geojson_coords) && c.geojson_coords.length >= 2)
+      .map((c) => lineF(c.geojson_coords, { rank: c.rank, sym: S.symRanks.has(c.rank) }));
+    setData("alt", fc(alt));
+
+    const color = routeColor(sel);
+    if (S.map.getLayer("sel-line")) S.map.setPaintProperty("sel-line", "line-color", color);
+    if (S.map.getLayer("trail-map")) S.map.setPaintProperty("trail-map", "line-color", color);
+
+    if (sel && Array.isArray(sel.geojson_coords) && sel.geojson_coords.length >= 2) {
+      const coords = sel.geojson_coords;
+      setData("sel", fc([lineF(coords, { rank: sel.rank })]));
+      setData(
+        "markers",
+        fc([pointF(coords[0], { kind: "start" }), pointF(coords[coords.length - 1], { kind: "end", color })])
+      );
+    } else {
+      setData("sel", fc());
+      setData("markers", fc());
+    }
+
+    if (hasGT()) {
+      const g = res.ground_truth.geojson_coords;
+      setData("gt", fc([lineF(g, { kind: "gt" }), pointF(g[g.length - 1], { kind: "gt_end" })]));
+    } else {
+      setData("gt", fc());
+    }
+  }
+
+  function renderParticles(snap) {
+    if (!S.mapReady) return;
+    if (!snap || !Array.isArray(snap.points) || !snap.points.length) {
+      setData("particles", fc());
+      return;
+    }
+    setData(
+      "particles",
+      fc(
+        snap.points
+          .filter((p) => Array.isArray(p) && p.length >= 2)
+          .map((p) => ({ type: "Feature", geometry: { type: "Point", coordinates: p }, properties: {} }))
+      )
+    );
+  }
+
+  function renderBeacon(pose, state, source) {
+    if (!S.mapReady) return;
+    if (!pose) {
+      setData("beacon", fc());
+      setData("unc", fc());
+      return;
+    }
+    setData("beacon", fc([pointF([pose.lon, pose.lat], { state, heading: isNum(pose.hdg) ? pose.hdg : 0 })]));
+    if (source === "causal" && isNum(pose.spread)) {
+      setData("unc", fc([circleF(pose.lat, pose.lon, clamp(Number(pose.spread), 5, 25000), { state }, 64)]));
+    } else {
+      setData("unc", fc());
+    }
+  }
+
+  function renderTrail(trail, source) {
+    if (!S.mapReady) return;
+    if (!trail || !trail.length) {
+      setData("trail", fc());
+      return;
+    }
+    const features = [];
+    if (source === "causal") {
+      if (trail.length >= 2) features.push(lineF(trail, { kind: "causal" }));
+      trail.forEach((c) => features.push(pointF(c, { kind: "causal-pt" })));
+    } else if (trail.length >= 2) {
+      features.push(lineF(trail, { kind: "map" }));
+    }
+    setData("trail", fc(features));
+  }
+
+  function applyLayerVisibility() {
+    if (!S.mapReady) return;
+    const m = S.map;
+    const vis = (ids, on) =>
+      ids.forEach((id) => {
+        if (m.getLayer(id)) m.setLayoutProperty(id, "visibility", on ? "visible" : "none");
+      });
+    const has = Boolean(S.result);
+    const rev = has && S.revealed;
+    vis(["particles"], has && dom.lyrParticles.checked);
+    vis(["beacon", "unc-fill", "unc-line", "trail-map", "trail-causal", "trail-causal-pts"], has && dom.lyrBeacon.checked);
+    vis(["alt-line", "alt-sym"], rev && dom.lyrTop5.checked);
+    vis(["sel-casing", "sel-line", "markers"], rev);
+    vis(["gt-line", "gt-end"], hasGT() && dom.lyrGroundTruth.checked);
+    vis(["area-fill", "area-line"], dom.lyrBbox.checked);
+    vis(["pick-fill", "pick-line", "pick-pt"], dom.lyrPin.checked);
+  }
+
+  function fitPadding() {
+    const el = dom.mapEl;
+    const w = el.clientWidth || 800;
+    const h = el.clientHeight || 500;
+    const hudOn = !dom.mapHud.classList.contains("hidden");
+    const left = hudOn && w > 700 ? 296 : 36;
+    const vert = h > 260 ? 44 : 16;
+    return { top: vert, bottom: vert, left, right: 36 };
+  }
+
+  function fitLngLatBounds(minLon, minLat, maxLon, maxLat, opts = {}) {
+    if (!S.mapReady) return;
+    if (![minLon, minLat, maxLon, maxLat].every(Number.isFinite)) return;
+    const duration = opts.animate === false ? 0 : 750;
+    if (Math.abs(maxLon - minLon) < 1e-6 && Math.abs(maxLat - minLat) < 1e-6) {
+      S.map.easeTo({ center: [minLon, minLat], zoom: opts.maxZoom || 15, duration });
+      return;
+    }
+    try {
+      S.map.fitBounds(
+        [
+          [minLon, minLat],
+          [maxLon, maxLat],
+        ],
+        { padding: fitPadding(), maxZoom: opts.maxZoom || 16, duration }
+      );
+    } catch (err) {
+      console.warn("[map] fitBounds failed", err);
+    }
+  }
+
+  function fitCoordList(coords, opts) {
+    let minLon = Infinity;
+    let minLat = Infinity;
+    let maxLon = -Infinity;
+    let maxLat = -Infinity;
+    coords.forEach((c) => {
+      if (!Array.isArray(c) || !isNum(c[0]) || !isNum(c[1])) return;
+      minLon = Math.min(minLon, c[0]);
+      maxLon = Math.max(maxLon, c[0]);
+      minLat = Math.min(minLat, c[1]);
+      maxLat = Math.max(maxLat, c[1]);
+    });
+    if (Number.isFinite(minLon)) fitLngLatBounds(minLon, minLat, maxLon, maxLat, opts);
+  }
+
+  function fitActiveMap(animate) {
+    const bb = S.activeMap?.bbox;
+    if (!validBbox(bb)) {
+      if (!S.activeMap) worldView(animate);
+      return;
+    }
+    const [s, w, n, e] = bb.map(Number);
+    fitLngLatBounds(w, s, e, n, { maxZoom: 14.5, animate });
+  }
+
+  function fitPick() {
+    if (!S.pick) return;
+    const r = currentRadius() * 1000 * 1.15;
+    const dLat = r / 111320;
+    const dLon = r / (111320 * Math.max(Math.cos((S.pick.lat * Math.PI) / 180), 0.05));
+    fitLngLatBounds(S.pick.lon - dLon, S.pick.lat - dLat, S.pick.lon + dLon, S.pick.lat + dLat, { maxZoom: 15 });
+  }
+
+  function fitCandidate(rank) {
+    const c = candidates().find((x) => x.rank === rank);
+    if (!c || !Array.isArray(c.geojson_coords) || c.geojson_coords.length < 2) return;
+    const coords = [...c.geojson_coords];
+    if (hasGT()) coords.push(...S.result.ground_truth.geojson_coords);
+    fitCoordList(coords, { maxZoom: 16.5 });
+  }
+
+  function fitForNewResult() {
+    // LIVE: frame the search area only — framing the final answer would leak future information.
+    if (isLive()) {
+      fitActiveMap(true);
+      return;
+    }
+    const coords = [];
+    candidates().forEach((c) => {
+      if (Array.isArray(c.geojson_coords)) coords.push(...c.geojson_coords);
+    });
+    if (hasGT()) coords.push(...S.result.ground_truth.geojson_coords);
+    if (coords.length >= 2) fitCoordList(coords, { maxZoom: 16 });
+    else fitActiveMap(true);
+  }
+
+  function fitView() {
+    if (S.result && S.revealed && selectedCandidate()?.geojson_coords?.length >= 2) {
+      fitCandidate(S.selectedRank);
+    } else if (S.activeMap) {
+      fitActiveMap(true);
+    } else if (S.pick) {
+      fitPick();
+    } else {
+      worldView(true);
+    }
+  }
+
+  function worldView(animate = true) {
+    if (!S.map) return;
+    S.map.flyTo({ center: WORLD_VIEW.center, zoom: WORLD_VIEW.zoom, duration: animate ? 800 : 0, essential: true });
+  }
+
+  // ------------------------------------------------------------------------
+  // Tabs, panel, events
+  // ------------------------------------------------------------------------
+  function selectTab(which, focus) {
+    const video = which === "video";
+    dom.tabVideo.setAttribute("aria-selected", String(video));
+    dom.tabBenchmark.setAttribute("aria-selected", String(!video));
+    dom.tabVideo.tabIndex = video ? 0 : -1;
+    dom.tabBenchmark.tabIndex = video ? -1 : 0;
+    dom.paneVideo.classList.toggle("hidden", !video);
+    dom.paneBenchmark.classList.toggle("hidden", video);
+    if (focus) (video ? dom.tabVideo : dom.tabBenchmark).focus();
+  }
+
+  function setHypCollapsed(collapsed) {
+    dom.workspace.classList.toggle("hyp-collapsed", collapsed);
+    dom.hypToggleBtn.setAttribute("aria-expanded", String(!collapsed));
+    dom.hypToggleIcon.setAttribute("href", collapsed ? "#i-chevron-left" : "#i-chevron-right");
+    const label = collapsed ? "Expand hypotheses panel" : "Collapse hypotheses panel";
+    dom.hypToggleBtn.title = label;
+    dom.hypToggleBtn.setAttribute("aria-label", label);
+    requestAnimationFrame(() => {
+      if (S.map) S.map.resize();
+      drawOdometry(S.t);
+    });
   }
 
   function wireEvents() {
-    // Mode tabs
-    dom.tabVideoBtn.addEventListener("click", () => switchMode("video"));
-    dom.tabStressBtn.addEventListener("click", () => switchMode("stress"));
-
-    // Quick city pills
-    dom.quickCityPills.addEventListener("click", (e) => {
-      const btn = e.target.closest(".city-pill");
-      if (!btn) return;
-      const city = btn.dataset.city;
-      if (city) {
-        dom.cityQueryInput.value = city;
-        loadCityMap(city, Number(dom.radiusSlider.value));
-      }
-    });
-
-    // Search form
-    dom.mapLoadForm.addEventListener("submit", (e) => {
+    // Clues
+    dom.clueForm.addEventListener("submit", (e) => {
       e.preventDefault();
-      const q = dom.cityQueryInput.value.trim() || appState.activeMap?.name || "Lisbon";
-      loadCityMap(q, Number(dom.radiusSlider.value));
+      runClueSearch(dom.clueInput.value, { explicit: true });
+    });
+    dom.clueInput.addEventListener("input", () => scheduleClueSearch(650));
+    dom.pickOnMapBtn.addEventListener("click", () => setPickArmed(!S.pickArmed));
+
+    bindSeg(dom.drivingSideGroup, "side", (side) => {
+      S.drivingSide = side;
+      if (dom.clueInput.value.trim()) runClueSearch(dom.clueInput.value, { explicit: false, fly: false });
     });
 
     dom.radiusSlider.addEventListener("input", () => {
-      dom.radiusValue.textContent = `${Number(dom.radiusSlider.value).toFixed(1)} km`;
+      dom.radiusValue.textContent = `${currentRadius().toFixed(1)} km`;
+      renderPick();
+    });
+    dom.radiusSlider.addEventListener("change", () => {
+      if (S.clue.last && S.clue.last.city_option && dom.clueInput.value.trim()) {
+        clearTimeout(S.clue.timer);
+        S.clue.timer = setTimeout(() => runClueSearch(dom.clueInput.value, { explicit: false, fly: false }), 200);
+      }
     });
 
-    // Stress test sliders
-    const updateScaleLabel = () => {
-      const v = Number(dom.scaleErrorSlider.value);
-      const pct = Math.round((v - 1.0) * 100);
-      const sign = pct >= 0 ? "+" : "";
-      dom.scaleErrorValue.textContent = `${v.toFixed(2)}× (${sign}${pct}%)`;
-    };
-    dom.scaleErrorSlider.addEventListener("input", updateScaleLabel);
-    updateScaleLabel();
+    // Storage
+    dom.pruneBtn.addEventListener("click", pruneCache);
 
-    dom.yawNoiseSlider.addEventListener("input", () => {
-      dom.yawNoiseValue.textContent = `${Number(dom.yawNoiseSlider.value).toFixed(1)}°/s`;
+    // Tabs
+    dom.tabVideo.addEventListener("click", () => selectTab("video"));
+    dom.tabBenchmark.addEventListener("click", () => selectTab("bench"));
+    [dom.tabVideo, dom.tabBenchmark].forEach((tab) => {
+      tab.addEventListener("keydown", (e) => {
+        if (e.key === "ArrowRight" || e.key === "ArrowLeft" || e.key === "Home" || e.key === "End") {
+          e.preventDefault();
+          const toVideo = e.key === "Home" ? true : e.key === "End" ? false : tab === dom.tabBenchmark;
+          selectTab(toVideo ? "video" : "bench", true);
+        }
+      });
     });
 
-    dom.minTurnsSlider.addEventListener("input", () => {
-      const n = Number(dom.minTurnsSlider.value);
-      dom.minTurnsValue.textContent = `${n} turns`;
+    // Video input
+    dom.videoDropzone.addEventListener("click", (e) => {
+      if (e.target.closest("#videoClearBtn")) return;
+      dom.videoFileInput.click();
     });
-
-    dom.runStressBtn.addEventListener("click", runStressTest);
-
-    // Video upload dropzone
-    dom.videoDropzone.addEventListener("click", () => dom.videoFileInput.click());
     dom.videoDropzone.addEventListener("keydown", (e) => {
+      if (e.target !== dom.videoDropzone) return;
       if (e.key === "Enter" || e.key === " ") {
         e.preventDefault();
         dom.videoFileInput.click();
       }
     });
     dom.videoFileInput.addEventListener("change", () => {
-      if (dom.videoFileInput.files && dom.videoFileInput.files[0]) {
-        handleSelectedVideoFile(dom.videoFileInput.files[0]);
-      }
+      const f = dom.videoFileInput.files && dom.videoFileInput.files[0];
+      if (f) handleFile(f);
     });
-    dom.videoDropzone.addEventListener("dragover", (e) => {
-      e.preventDefault();
-      dom.videoDropzone.classList.add("drag-over");
-    });
-    dom.videoDropzone.addEventListener("dragleave", () => {
-      dom.videoDropzone.classList.remove("drag-over");
-    });
+    ["dragenter", "dragover"].forEach((ev) =>
+      dom.videoDropzone.addEventListener(ev, (e) => {
+        e.preventDefault();
+        dom.videoDropzone.classList.add("drag-over");
+      })
+    );
+    ["dragleave", "dragend"].forEach((ev) =>
+      dom.videoDropzone.addEventListener(ev, () => dom.videoDropzone.classList.remove("drag-over"))
+    );
     dom.videoDropzone.addEventListener("drop", (e) => {
       e.preventDefault();
       dom.videoDropzone.classList.remove("drag-over");
-      const file = e.dataTransfer?.files?.[0];
-      if (file) handleSelectedVideoFile(file);
+      const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+      if (f) handleFile(f);
+    });
+    dom.videoClearBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      clearFile();
+    });
+    dom.privacyToggle.addEventListener("change", syncPrivacyUi);
+    dom.runVideoBtn.addEventListener("click", runVideo);
+
+    dom.syncedVideo.addEventListener("click", togglePlay);
+    dom.syncedVideo.addEventListener("error", () => {
+      if (!S.hasVideo || !dom.syncedVideo.getAttribute("src")) return;
+      const privacy = Boolean(S.result && S.result.privacy_blur);
+      showNotice(
+        dom.videoNotice,
+        privacy
+          ? "Blurred preview unavailable (fail-closed). The server never falls back to the raw upload. Map playback continues without video."
+          : "Preview could not be decoded by the browser. Map playback continues without video.",
+        "warn"
+      );
+      S.hasVideo = false;
+      dom.videoPreview.classList.add("hidden");
     });
 
-    dom.privacyBlurToggle.addEventListener("change", () => {
-      dom.privacyToggleCard.classList.toggle("armed", dom.privacyBlurToggle.checked);
+    // Benchmark
+    [dom.scaleErrorSlider, dom.yawNoiseSlider, dom.minTurnsSlider].forEach((el) =>
+      el.addEventListener("input", syncBenchLabels)
+    );
+    bindSeg(dom.benchModeGroup, "mode", (mode) => {
+      S.benchMode = mode;
     });
-
-    dom.locateVideoBtn.addEventListener("click", runVideoGeolocation);
-
-    // Map layer toggles
-    dom.toggleParticles.addEventListener("change", applyLayerVisibility);
-    dom.togglePinpoint.addEventListener("change", () => {
-      applyLayerVisibility();
-      if (appState.currentResult) updateFrameAtTime(appState.playbackTimeSec, true);
+    dom.benchSeed.addEventListener("input", () => {
+      dom.benchSeed.value = dom.benchSeed.value.replace(/[^0-9]/g, "");
     });
-    dom.toggleAltRoutes.addEventListener("change", applyLayerVisibility);
-    dom.toggleGroundTruth.addEventListener("change", () => {
-      renderSelectedAndAltRoutes();
-      applyLayerVisibility();
-    });
+    dom.runBenchBtn.addEventListener("click", runBenchmark);
 
-    // Candidates drawer collapse toggle
-    dom.candidatesDrawerHeader.addEventListener("click", () => {
-      dom.candidatesDrawer.classList.toggle("collapsed");
-    });
-
-    // Playback bar controls
-    dom.playPauseBtn.addEventListener("click", togglePlayback);
-
-    dom.timelineScrubber.addEventListener("input", () => {
-      if (!appState.currentResult) return;
-      const frac = Number(dom.timelineScrubber.value) / 1000;
-      seekToTime(frac * appState.durationSec);
-    });
-
-    document.querySelectorAll(".speed-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const spd = Number(btn.dataset.speed) || 1;
-        appState.playbackSpeed = spd;
-        document.querySelectorAll(".speed-btn").forEach((b) => b.classList.toggle("active", b === btn));
-        if (appState.hasSyncedVideo) {
-          dom.syncedVideo.playbackRate = spd;
-        }
-      });
-    });
-
-    // Keep synced <video> click / ended aligned
-    dom.syncedVideo.addEventListener("click", togglePlayback);
-    dom.syncedVideo.addEventListener("ended", () => {
-      if (appState.isPlaying) {
-        appState.playbackTimeSec = appState.durationSec;
-        updateFrameAtTime(appState.durationSec, true);
-        stopPlayback();
+    // Layers
+    dom.lyrParticles.addEventListener("change", applyLayerVisibility);
+    dom.lyrBeacon.addEventListener("change", applyLayerVisibility);
+    dom.lyrTop5.addEventListener("change", applyLayerVisibility);
+    dom.lyrGroundTruth.addEventListener("change", applyLayerVisibility);
+    dom.lyrBbox.addEventListener("change", applyLayerVisibility);
+    dom.lyrPin.addEventListener("change", applyLayerVisibility);
+    dom.lyrFollow.addEventListener("change", () => {
+      if (dom.lyrFollow.checked && S.result && S.mapReady) {
+        const src = effectiveSource();
+        const pose = src === "causal" ? causalPose(S.snaps[snapIndexAt(S.t)] || null) : mapPose(S.t)?.pose;
+        if (pose) S.map.easeTo({ center: [pose.lon, pose.lat], zoom: Math.max(S.map.getZoom(), 15), duration: 400 });
       }
     });
+    dom.btnFitView.addEventListener("click", fitView);
+    dom.btnWorldView.addEventListener("click", () => worldView(true));
 
-    // Spacebar toggles playback when not typing in an input
+    // Playback
+    dom.playBtn.addEventListener("click", togglePlay);
+    dom.stepBackBtn.addEventListener("click", () => stepSnapshot(-1));
+    dom.stepFwdBtn.addEventListener("click", () => stepSnapshot(1));
+    dom.scrubber.addEventListener("input", () => {
+      if (!S.result) return;
+      if (S.playing) pause();
+      seek((Number(dom.scrubber.value) / 1000) * S.duration);
+    });
+    bindSeg(dom.speedGroup, "speed", (v) => setSpeed(Number(v)));
+    bindSeg(dom.replaySourceGroup, "source", (src) => {
+      if (isLive()) {
+        setSeg(dom.replaySourceGroup, "source", "causal");
+        return;
+      }
+      S.replaySource = src;
+      S.lastPoseKey = "";
+      frame(S.t, true);
+    });
+
+    // Hypotheses panel
+    dom.hypToggleBtn.addEventListener("click", () => {
+      setHypCollapsed(!dom.workspace.classList.contains("hyp-collapsed"));
+    });
+
+    // Keyboard
     window.addEventListener("keydown", (e) => {
-      if (e.code !== "Space" || !appState.currentResult) return;
-      const tag = document.activeElement?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || tag === "BUTTON") return;
-      e.preventDefault();
-      togglePlayback();
-    });
-
-    // Redraw high-DPI ghost canvas cleanly on window resize
-    window.addEventListener("resize", () => {
-      if (appState.currentResult) {
-        const m = appState.currentResult.motion_summary || {};
-        drawGhostCanvas(m.ghost_points || [], appState.playbackTimeSec, m.detected_turns || []);
-      } else {
-        drawGhostCanvas([], 0, []);
+      if (e.key === "Escape" && S.pickArmed) {
+        setPickArmed(false);
+        return;
+      }
+      const el = document.activeElement;
+      const tag = el ? el.tagName : "";
+      if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA" || (el && el.isContentEditable)) return;
+      if (!S.result || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.code === "Space") {
+        if (tag === "BUTTON" || tag === "SUMMARY" || tag === "TR" || tag === "VIDEO") return;
+        e.preventDefault();
+        togglePlay();
+      } else if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+        if (tag === "BUTTON" || dom.mapEl.contains(el)) return;
+        e.preventDefault();
+        stepSnapshot(e.key === "ArrowRight" ? 1 : -1);
       }
     });
+
+    // Resizing
+    if (typeof ResizeObserver !== "undefined") {
+      const ro = new ResizeObserver(() => drawOdometry(S.t));
+      ro.observe(dom.odoCanvas.parentElement);
+      const mro = new ResizeObserver(() => {
+        if (S.map) S.map.resize();
+      });
+      mro.observe(dom.mapEl.parentElement);
+    } else {
+      window.addEventListener("resize", () => drawOdometry(S.t));
+    }
   }
 
-  // --------------------------------------------------------------------------
+  function verifyDom() {
+    const missing = Object.entries(dom)
+      .filter(([, el]) => !el)
+      .map(([k]) => k);
+    if (missing.length) console.error("[driftgeist] missing DOM elements:", missing.join(", "));
+    return missing.length === 0;
+  }
+
+  // ------------------------------------------------------------------------
   // Boot
-  // --------------------------------------------------------------------------
-  document.addEventListener("DOMContentLoaded", () => {
+  // ------------------------------------------------------------------------
+  function boot() {
+    if (!verifyDom()) return;
     wireEvents();
+    selectTab("video");
+    syncPrivacyUi();
+    syncBenchLabels();
+    dom.radiusValue.textContent = `${currentRadius().toFixed(1)} km`;
+    setSpeed(1);
+    setHypCollapsed(window.innerWidth < 1240);
     initMap();
-    drawGhostCanvas([], 0, []);
-    bootstrapStatus();
-  });
+    clearResult();
+    resetClueResults();
+    syncActionStates();
+    refreshStatus({ fit: true });
+    loadRefClips();
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", boot);
+  } else {
+    boot();
+  }
 })();

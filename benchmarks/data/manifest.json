@@ -1,0 +1,579 @@
+{
+  "schema_version": "1.0",
+  "created_utc": "2026-12-19T20:08:14Z",
+  "data_dir": "/root/driftgeist/benchmarks/data",
+  "summary": {
+    "total_clips": 9,
+    "gt_clips": 8,
+    "non_gt_clips": 1,
+    "continents": [
+      "Asia",
+      "Europe",
+      "North America"
+    ],
+    "countries": [
+      "germany",
+      "japan",
+      "united_kingdom",
+      "usa"
+    ],
+    "driving_sides": [
+      "LHT",
+      "RHT"
+    ],
+    "total_duration_sec": 1248.5,
+    "total_gt_dist_m": 11826.1,
+    "total_size_mb": 225.22,
+    "within_600mb_budget": true
+  },
+  "clips": [
+    {
+      "drive_id": "2011_09_30_drive_0027",
+      "video_file": "2011_09_30_drive_0027.mp4",
+      "gt_file": "2011_09_30_drive_0027_gt.json",
+      "has_gt": true,
+      "gt_sensors": [
+        "oxts_gps_imu_10hz"
+      ],
+      "source": "KITTI Raw",
+      "license": "CC BY-NC-SA 3.0",
+      "region": "Karlsruhe, Germany",
+      "country": "germany",
+      "continent": "Europe",
+      "driving_side": "RHT",
+      "description": "Karlsruhe residential/urban loop with rich turns",
+      "hfov_deg": 81.846,
+      "hfov_deg_approx": null,
+      "resolution": [
+        640,
+        194
+      ],
+      "fps": 9.621,
+      "nb_frames": 1106,
+      "duration_sec": 114.85,
+      "total_dist_m": 691.1,
+      "turn_count": 7,
+      "total_abs_yaw_deg": 665.7,
+      "net_yaw_deg": 370.6,
+      "bbox": [
+        48.985203,
+        8.392773,
+        48.986737,
+        8.395845
+      ],
+      "start_latlon": [
+        48.985237,
+        8.3936415
+      ],
+      "end_latlon": [
+        48.9852034,
+        8.3937599
+      ],
+      "gt_verified": true,
+      "gt_verification": {
+        "corr_dyaw_dt_vs_wz": 0.99868,
+        "mae_dyaw_dt_vs_wz_rad_s": 0.00568,
+        "median_yaw_vs_vel_deg": 0.301,
+        "mean_speed_vnve_vs_vf_m_s": 0.0002,
+        "max_img_oxts_ts_diff_s": 0.0246,
+        "verified": true,
+        "turn_count": 7,
+        "total_abs_yaw_deg": 665.7,
+        "net_yaw_deg": 370.6,
+        "turns_deg": [
+          92.2,
+          -87.0,
+          93.3,
+          85.9,
+          -30.9,
+          77.5,
+          85.1
+        ]
+      },
+      "video_size_bytes": 15719041,
+      "gt_size_bytes": 92917,
+      "total_size_mb": 15.08
+    },
+    {
+      "drive_id": "2011_10_03_drive_0042",
+      "video_file": "2011_10_03_drive_0042.mp4",
+      "gt_file": "2011_10_03_drive_0042_gt.json",
+      "has_gt": true,
+      "gt_sensors": [
+        "oxts_gps_imu_10hz"
+      ],
+      "source": "KITTI Raw",
+      "license": "CC BY-NC-SA 3.0",
+      "region": "Karlsruhe, Germany",
+      "country": "germany",
+      "continent": "Europe",
+      "driving_side": "RHT",
+      "description": "Karlsruhe fast arterial + urban turns",
+      "hfov_deg": 81.6,
+      "hfov_deg_approx": null,
+      "resolution": [
+        640,
+        194
+      ],
+      "fps": 9.647,
+      "nb_frames": 1170,
+      "duration_sec": 121.18,
+      "total_dist_m": 2586.0,
+      "turn_count": 3,
+      "total_abs_yaw_deg": 443.0,
+      "net_yaw_deg": -392.2,
+      "bbox": [
+        49.006523,
+        8.464848,
+        49.01747,
+        8.489356
+      ],
+      "start_latlon": [
+        49.0067192,
+        8.4893559
+      ],
+      "end_latlon": [
+        49.0156374,
+        8.4658573
+      ],
+      "gt_verified": true,
+      "gt_verification": {
+        "corr_dyaw_dt_vs_wz": 0.99964,
+        "mae_dyaw_dt_vs_wz_rad_s": 0.00196,
+        "median_yaw_vs_vel_deg": 0.222,
+        "mean_speed_vnve_vs_vf_m_s": 0.0002,
+        "max_img_oxts_ts_diff_s": 0.0068,
+        "verified": true,
+        "turn_count": 3,
+        "total_abs_yaw_deg": 443.0,
+        "net_yaw_deg": -392.2,
+        "turns_deg": [
+          -97.0,
+          -144.1,
+          -122.1
+        ]
+      },
+      "video_size_bytes": 13423524,
+      "gt_size_bytes": 100808,
+      "total_size_mb": 12.9
+    },
+    {
+      "drive_id": "2011_09_30_drive_0033",
+      "video_file": "2011_09_30_drive_0033.mp4",
+      "gt_file": "2011_09_30_drive_0033_gt.json",
+      "has_gt": true,
+      "gt_sensors": [
+        "oxts_gps_imu_10hz"
+      ],
+      "source": "KITTI Raw",
+      "license": "CC BY-NC-SA 3.0",
+      "region": "Karlsruhe, Germany",
+      "country": "germany",
+      "continent": "Europe",
+      "driving_side": "RHT",
+      "description": "Karlsruhe suburban/urban curves + intersections",
+      "hfov_deg": 81.846,
+      "hfov_deg_approx": null,
+      "resolution": [
+        640,
+        194
+      ],
+      "fps": 9.637,
+      "nb_frames": 1594,
+      "duration_sec": 165.31,
+      "total_dist_m": 1703.5,
+      "turn_count": 6,
+      "total_abs_yaw_deg": 1016.7,
+      "net_yaw_deg": -340.5,
+      "bbox": [
+        48.967487,
+        8.47557,
+        48.97256,
+        8.482051
+      ],
+      "start_latlon": [
+        48.9721045,
+        8.476147
+      ],
+      "end_latlon": [
+        48.9720893,
+        8.4762943
+      ],
+      "gt_verified": true,
+      "gt_verification": {
+        "corr_dyaw_dt_vs_wz": 0.99897,
+        "mae_dyaw_dt_vs_wz_rad_s": 0.00456,
+        "median_yaw_vs_vel_deg": 0.466,
+        "mean_speed_vnve_vs_vf_m_s": 0.0004,
+        "max_img_oxts_ts_diff_s": 0.0297,
+        "verified": true,
+        "turn_count": 6,
+        "total_abs_yaw_deg": 1016.7,
+        "net_yaw_deg": -340.5,
+        "turns_deg": [
+          -153.0,
+          -130.2,
+          69.7,
+          -146.7,
+          -62.6,
+          -126.9
+        ]
+      },
+      "video_size_bytes": 30597509,
+      "gt_size_bytes": 136557,
+      "total_size_mb": 29.31
+    },
+    {
+      "drive_id": "2011_09_30_drive_0034",
+      "video_file": "2011_09_30_drive_0034.mp4",
+      "gt_file": "2011_09_30_drive_0034_gt.json",
+      "has_gt": true,
+      "gt_sensors": [
+        "oxts_gps_imu_10hz"
+      ],
+      "source": "KITTI Raw",
+      "license": "CC BY-NC-SA 3.0",
+      "region": "Karlsruhe, Germany",
+      "country": "germany",
+      "continent": "Europe",
+      "driving_side": "RHT",
+      "description": "Karlsruhe residential neighborhood turns",
+      "hfov_deg": 81.846,
+      "hfov_deg_approx": null,
+      "resolution": [
+        640,
+        194
+      ],
+      "fps": 9.639,
+      "nb_frames": 1224,
+      "duration_sec": 126.88,
+      "total_dist_m": 918.8,
+      "turn_count": 4,
+      "total_abs_yaw_deg": 569.5,
+      "net_yaw_deg": -220.9,
+      "bbox": [
+        48.96646,
+        8.476445,
+        48.972534,
+        8.478664
+      ],
+      "start_latlon": [
+        48.972534,
+        8.4785981
+      ],
+      "end_latlon": [
+        48.9678306,
+        8.4764447
+      ],
+      "gt_verified": true,
+      "gt_verification": {
+        "corr_dyaw_dt_vs_wz": 0.99826,
+        "mae_dyaw_dt_vs_wz_rad_s": 0.00531,
+        "median_yaw_vs_vel_deg": 0.469,
+        "mean_speed_vnve_vs_vf_m_s": 0.0004,
+        "max_img_oxts_ts_diff_s": 0.0064,
+        "verified": true,
+        "turn_count": 4,
+        "total_abs_yaw_deg": 569.5,
+        "net_yaw_deg": -220.9,
+        "turns_deg": [
+          -122.1,
+          36.5,
+          -34.4,
+          -141.4
+        ]
+      },
+      "video_size_bytes": 22012820,
+      "gt_size_bytes": 103780,
+      "total_size_mb": 21.09
+    },
+    {
+      "drive_id": "comma2k19_sf_2018_07_29_s3_4",
+      "video_file": "comma2k19_sf_2018_07_29_s3_4.mp4",
+      "gt_file": "comma2k19_sf_2018_07_29_s3_4_gt.json",
+      "has_gt": true,
+      "gt_sensors": [
+        "gps_imu_20hz"
+      ],
+      "source": "comma2k19",
+      "license": "MIT",
+      "region": "San Francisco, CA, USA",
+      "country": "usa",
+      "continent": "North America",
+      "driving_side": "RHT",
+      "description": "San Francisco daytime urban/suburban turns (2 continuous 1-min segments)",
+      "hfov_deg": 65.203,
+      "hfov_deg_approx": null,
+      "resolution": [
+        640,
+        480
+      ],
+      "fps": 20.0,
+      "nb_frames": 2400,
+      "duration_sec": 119.95,
+      "total_dist_m": 1097.9,
+      "turn_count": 2,
+      "total_abs_yaw_deg": 248.6,
+      "net_yaw_deg": 106.3,
+      "bbox": [
+        37.714273,
+        -122.472617,
+        37.716981,
+        -122.464219
+      ],
+      "start_latlon": [
+        37.7143156,
+        -122.4642187
+      ],
+      "end_latlon": [
+        37.7150727,
+        -122.4720066
+      ],
+      "gt_verified": true,
+      "gt_verification": {
+        "corr_dyaw_dt_vs_wz": 0.99946,
+        "mae_dyaw_dt_vs_wz_rad_s": 0.00283,
+        "median_yaw_vs_vel_deg": 0.713,
+        "mean_speed_vnve_vs_vf_m_s": 0.0138,
+        "verified": true,
+        "turn_count": 2,
+        "total_abs_yaw_deg": 248.6,
+        "net_yaw_deg": 106.3,
+        "turns_deg": [
+          -45.4,
+          154.4
+        ]
+      },
+      "video_size_bytes": 11557315,
+      "gt_size_bytes": 210773,
+      "total_size_mb": 11.22
+    },
+    {
+      "drive_id": "comma2k19_dc_2018_08_17_s12_13",
+      "video_file": "comma2k19_dc_2018_08_17_s12_13.mp4",
+      "gt_file": "comma2k19_dc_2018_08_17_s12_13_gt.json",
+      "has_gt": true,
+      "gt_sensors": [
+        "gps_imu_20hz"
+      ],
+      "source": "comma2k19",
+      "license": "MIT",
+      "region": "Daly City, CA, USA",
+      "country": "usa",
+      "continent": "North America",
+      "driving_side": "RHT",
+      "description": "Daly City daytime suburban streets & turns (2 continuous 1-min segments)",
+      "hfov_deg": 65.203,
+      "hfov_deg_approx": null,
+      "resolution": [
+        640,
+        480
+      ],
+      "fps": 20.0,
+      "nb_frames": 2400,
+      "duration_sec": 119.95,
+      "total_dist_m": 955.9,
+      "turn_count": 3,
+      "total_abs_yaw_deg": 329.7,
+      "net_yaw_deg": 180.0,
+      "bbox": [
+        37.669519,
+        -122.466876,
+        37.675129,
+        -122.460641
+      ],
+      "start_latlon": [
+        37.6701377,
+        -122.466876
+      ],
+      "end_latlon": [
+        37.6751289,
+        -122.460649
+      ],
+      "gt_verified": true,
+      "gt_verification": {
+        "corr_dyaw_dt_vs_wz": 0.99709,
+        "mae_dyaw_dt_vs_wz_rad_s": 0.00228,
+        "median_yaw_vs_vel_deg": 0.924,
+        "mean_speed_vnve_vs_vf_m_s": 0.0165,
+        "verified": true,
+        "turn_count": 3,
+        "total_abs_yaw_deg": 329.7,
+        "net_yaw_deg": 180.0,
+        "turns_deg": [
+          96.7,
+          51.8,
+          58.3
+        ]
+      },
+      "video_size_bytes": 13605482,
+      "gt_size_bytes": 209135,
+      "total_size_mb": 13.17
+    },
+    {
+      "drive_id": "uk_cheshire_125301_002",
+      "video_file": "uk_cheshire_125301_002.mp4",
+      "gt_file": "uk_cheshire_125301_002_gt.json",
+      "has_gt": true,
+      "gt_sensors": [
+        "gps_10hz_nmea"
+      ],
+      "source": "UK-Road-DashCam (aap9002/UK-Road-DashCam)",
+      "license": "MIT",
+      "region": "Cheshire, United Kingdom",
+      "country": "united_kingdom",
+      "continent": "Europe",
+      "driving_side": "LHT",
+      "description": "UK LHT noon urban/suburban drive near Crewe/Nantwich with roundabouts & turns",
+      "hfov_deg": null,
+      "hfov_deg_approx": 115.0,
+      "resolution": [
+        640,
+        360
+      ],
+      "fps": 29.97,
+      "nb_frames": 5400,
+      "duration_sec": 180.18,
+      "total_dist_m": 1632.5,
+      "turn_count": 5,
+      "total_abs_yaw_deg": 817.3,
+      "net_yaw_deg": 38.8,
+      "bbox": [
+        53.088231,
+        -2.48773,
+        53.091625,
+        -2.468767
+      ],
+      "start_latlon": [
+        53.0884077,
+        -2.4687665
+      ],
+      "end_latlon": [
+        53.0916247,
+        -2.4877297
+      ],
+      "gt_verified": true,
+      "gt_verification": {
+        "corr_dyaw_dt_vs_wz": 0.35526,
+        "median_yaw_vs_gps_disp_deg": 1.03,
+        "mean_speed_rmc_vs_gps_disp_m_s": 0.241,
+        "n_gps_samples": 1801,
+        "gps_time_span_sec": 180.0,
+        "verified": true,
+        "turn_count": 5,
+        "total_abs_yaw_deg": 817.3,
+        "net_yaw_deg": 38.8,
+        "turns_deg": [
+          30.2,
+          35.8,
+          -88.3,
+          -57.2,
+          77.4
+        ]
+      },
+      "video_size_bytes": 44668629,
+      "gt_size_bytes": 115079,
+      "total_size_mb": 42.71
+    },
+    {
+      "drive_id": "uk_cheshire_130801_007",
+      "video_file": "uk_cheshire_130801_007.mp4",
+      "gt_file": "uk_cheshire_130801_007_gt.json",
+      "has_gt": true,
+      "gt_sensors": [
+        "gps_10hz_nmea"
+      ],
+      "source": "UK-Road-DashCam (aap9002/UK-Road-DashCam)",
+      "license": "MIT",
+      "region": "Cheshire, United Kingdom",
+      "country": "united_kingdom",
+      "continent": "Europe",
+      "driving_side": "LHT",
+      "description": "UK LHT afternoon roads & roundabouts near Winsford/Middlewich",
+      "hfov_deg": null,
+      "hfov_deg_approx": 115.0,
+      "resolution": [
+        640,
+        360
+      ],
+      "fps": 29.97,
+      "nb_frames": 5400,
+      "duration_sec": 180.18,
+      "total_dist_m": 2240.4,
+      "turn_count": 4,
+      "total_abs_yaw_deg": 626.8,
+      "net_yaw_deg": -58.0,
+      "bbox": [
+        53.176919,
+        -2.46816,
+        53.192757,
+        -2.452414
+      ],
+      "start_latlon": [
+        53.1769195,
+        -2.4680173
+      ],
+      "end_latlon": [
+        53.192757,
+        -2.4524142
+      ],
+      "gt_verified": true,
+      "gt_verification": {
+        "corr_dyaw_dt_vs_wz": 0.31991,
+        "median_yaw_vs_gps_disp_deg": 0.812,
+        "mean_speed_rmc_vs_gps_disp_m_s": 0.1828,
+        "n_gps_samples": 1801,
+        "gps_time_span_sec": 180.0,
+        "verified": true,
+        "turn_count": 4,
+        "total_abs_yaw_deg": 626.8,
+        "net_yaw_deg": -58.0,
+        "turns_deg": [
+          -40.0,
+          48.6,
+          -31.0,
+          -48.8
+        ]
+      },
+      "video_size_bytes": 60541795,
+      "gt_size_bytes": 116464,
+      "total_size_mb": 57.85
+    },
+    {
+      "drive_id": "tokyo_cc_shuto_day",
+      "video_file": "tokyo_cc_shuto_day.mp4",
+      "gt_file": null,
+      "has_gt": false,
+      "gt_sensors": [],
+      "source": "YouTube Creative Commons",
+      "source_url": "https://www.youtube.com/watch?v=nfS7HDv1EH8",
+      "license": "CC-BY (YouTube Creative Commons Attribution)",
+      "region": "Tokyo, Japan",
+      "country": "japan",
+      "continent": "Asia",
+      "driving_side": "LHT",
+      "description": "Tokyo daytime Metropolitan Expressway / Rainbow Bridge LHT drive (CC-BY, no GPS GT; out-of-map & LHT VO test)",
+      "hfov_deg": null,
+      "hfov_deg_approx": 100.0,
+      "resolution": [
+        640,
+        360
+      ],
+      "fps": 50.0,
+      "nb_frames": 6000,
+      "duration_sec": 120.0,
+      "total_dist_m": null,
+      "turn_count": null,
+      "total_abs_yaw_deg": null,
+      "net_yaw_deg": null,
+      "bbox": null,
+      "start_latlon": null,
+      "end_latlon": null,
+      "gt_verified": false,
+      "gt_verification": null,
+      "video_size_bytes": 22951104,
+      "gt_size_bytes": 0,
+      "total_size_mb": 21.89
+    }
+  ]
+}
