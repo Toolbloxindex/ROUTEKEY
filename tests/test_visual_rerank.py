@@ -5,7 +5,16 @@ from __future__ import annotations
 import numpy as np
 
 from driftgeist.osm_graph import RoadGraph
-from driftgeist.visual_rerank import _is_valid_scene_ocr_token, score_candidate_visual_match
+from driftgeist.server import _alt_optics_is_strictly_better, _should_try_alt_optics
+from driftgeist.video_vo import _AutoFovEstimator
+from driftgeist.visual_rerank import (
+    _EMBEDDED_REF_RE,
+    _compact_ref,
+    _is_valid_scene_ocr_token,
+    _token_matches_street,
+    find_ocr_seed_edges,
+    score_candidate_visual_match,
+)
 
 
 def test_ocr_filter_rejects_hud_watermarks_gps_and_generic_signs():
@@ -103,3 +112,55 @@ def test_visual_rerank_scores_road_class_and_ocr_bounded():
     assert len(info_hw["matched_ocr_streets"]) == 2
     assert info_res["ocr_bonus"] == 0.0
     assert b_hw > b_res + 6.0
+
+
+def test_fuzzy_ocr_embedded_ref_and_seed_edges():
+    g = _make_tiny_graph()
+
+    # Clipped / slightly noisy street signs still match multi-word OSM names safely
+    assert _token_matches_street("junipero serra bls", False, "junipero serra boulevard", "juniperoserraboulevard")
+    assert _token_matches_street("unipero serra blvd", False, "junipero serra boulevard", "juniperoserraboulevard")
+    assert not _token_matches_street("quiet lane", False, "junipero serra boulevard", "juniperoserraboulevard")
+
+    # Embedded highway route references inside directional signs
+    refs = [_compact_ref(m.group(1)) for m in _EMBEDDED_REF_RE.finditer("Northwich (A535) / M6")]
+    assert "a535" in refs and "m6" in refs
+
+    # find_ocr_seed_edges isolates the matching street edge cleanly
+    vc = {
+        "ocr_tokens": [
+            {"raw": "unipero Serra Blvd", "norm": "unipero serra blvd", "is_ref": False, "confidence": 0.91},
+        ]
+    }
+    seeds = find_ocr_seed_edges(g, vc, max_frac=0.9)
+    assert seeds.tolist() == [0]
+
+
+def test_alt_optics_rescue_and_aspect_prior():
+    assert _AutoFovEstimator.aspect_prior_hfov(640, 480) == 66.5
+    assert _AutoFovEstimator.aspect_prior_hfov(640, 360) == 84.0
+    assert _AutoFovEstimator.aspect_prior_hfov(640, 194) == 82.0
+
+    weak = {
+        "status_v2": "MULTI_MODAL_SYMMETRY",
+        "top_confidence_pct": 42.0,
+        "calibration": {"p_null": 0.45},
+        "candidates": [{"stage3_score": -32.0}],
+    }
+    strong = {
+        "status_v2": "ROAD_IDENTIFIED",
+        "top_confidence_pct": 94.0,
+        "calibration": {"p_null": 0.02},
+        "candidates": [{"stage3_score": -12.0}],
+    }
+    pinpoint = {
+        "status_v2": "PINPOINT_LOCK",
+        "top_confidence_pct": 99.5,
+        "calibration": {"p_null": 0.002},
+        "candidates": [{"stage3_score": -8.0}],
+    }
+    assert _should_try_alt_optics(weak)
+    assert not _should_try_alt_optics(pinpoint)
+    assert _alt_optics_is_strictly_better(weak, strong)
+    assert not _alt_optics_is_strictly_better(strong, weak)
+    assert not _alt_optics_is_strictly_better(weak, weak)

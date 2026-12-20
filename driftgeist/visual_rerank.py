@@ -101,9 +101,13 @@ _GENERIC_SIGN_STOPWORDS: frozenset[str] = frozenset(
     }
 )
 
-# Highway / route reference pattern (e.g., A5, A 5, B10, B 10, M6, IC2, US-101, I-280, E80)
+# Highway / route reference pattern (e.g., A5, A 5, B10, B 10, M6, IC2, US-101, I-280, E80, A535)
 _ROUTE_REF_RE = re.compile(
-    r"^(?:[ABMNIE]\s?-?\s?\d{1,3}|US\s?-?\s?\d{1,3}|I\s?-\s?\d{1,3}|I[CP]\s?-?\s?\d{1,2}|SR\s?-?\s?\d{1,3}|CA\s?-?\s?\d{1,3}|K\s?\d{3,4})$",
+    r"^(?:[ABMNIE]\s?-?\s?\d{1,4}|US\s?-?\s?\d{1,3}|I\s?-\s?\d{1,3}|I[CP]\s?-?\s?\d{1,2}|SR\s?-?\s?\d{1,3}|CA\s?-?\s?\d{1,3}|K\s?\d{3,4})$",
+    re.IGNORECASE,
+)
+_EMBEDDED_REF_RE = re.compile(
+    r"(?:^|[\s(/])((?:[ABMNIE]\s?-?\s?\d{1,4}|US\s?-\s?\d{1,3}|I\s?-\s?\d{1,3}|I[CP]\s?-?\s?\d{1,2}|CA\s?-\s?\d{1,3}))(?:[\s)/]|$)",
     re.IGNORECASE,
 )
 
@@ -216,7 +220,13 @@ class _SceneOcrEngine:
         try:
             from rapidocr_onnxruntime import RapidOCR
 
-            self._ocr = RapidOCR()
+            self._ocr = RapidOCR(
+                det_limit_type="max",
+                det_limit_side_len=960,
+                use_cls=False,
+                intra_op_num_threads=2,
+                inter_op_num_threads=1,
+            )
             self.available = True
         except Exception:
             self.available = False
@@ -232,7 +242,7 @@ class _SceneOcrEngine:
         self,
         video_path: str | Path,
         max_duration_sec: float = 180.0,
-        n_frames: int = 16,
+        n_frames: int = 12,
     ) -> list[dict[str, Any]]:
         """Extract watermark-free in-scene street/highway sign tokens."""
         if not self.available or self._ocr is None:
@@ -270,7 +280,7 @@ class _SceneOcrEngine:
                 y0 = int(0.05 * h0)
                 y1 = int(0.94 * h0) if (w0 / max(h0, 1)) > 2.3 else int(0.80 * h0)
                 roi = frame[y0:max(y0 + 16, y1), :]
-                # Cap width at 960px for fast CPU/CoreML inference while keeping crisp sign text
+                # Cap width at 960px (paired with det_limit_type="max" so DBNet never upscales ~10x!)
                 rh, rw = roi.shape[:2]
                 if rw > 960:
                     sc = 960.0 / float(rw)
@@ -287,17 +297,29 @@ class _SceneOcrEngine:
                         sc_val = float(raw_score)
                     except (TypeError, ValueError):
                         continue
-                    ok_tok, norm_tok, is_ref = _is_valid_scene_ocr_token(str(raw_txt), sc_val)
-                    if not ok_tok:
-                        continue
-                    prev = best_by_norm.get(norm_tok)
-                    if prev is None or sc_val > float(prev["confidence"]):
-                        best_by_norm[norm_tok] = {
-                            "raw": str(raw_txt).strip(),
-                            "norm": norm_tok,
-                            "is_ref": is_ref,
-                            "confidence": round(sc_val, 3),
-                        }
+                    raw_s = str(raw_txt).strip()
+                    ok_tok, norm_tok, is_ref = _is_valid_scene_ocr_token(raw_s, sc_val)
+                    if ok_tok:
+                        prev = best_by_norm.get(norm_tok)
+                        if prev is None or sc_val > float(prev["confidence"]):
+                            best_by_norm[norm_tok] = {
+                                "raw": raw_s,
+                                "norm": norm_tok,
+                                "is_ref": is_ref,
+                                "confidence": round(sc_val, 3),
+                            }
+                    # Also extract embedded route refs inside directional signs (e.g. "Northwich (A535)")
+                    if sc_val >= 0.72 and not _HUD_REJECT_RE.search(raw_s):
+                        for m_ref in _EMBEDDED_REF_RE.finditer(raw_s):
+                            ref_raw = m_ref.group(1).strip()
+                            ref_norm = _compact_ref(ref_raw)
+                            if len(ref_norm) >= 2 and ref_norm not in best_by_norm:
+                                best_by_norm[ref_norm] = {
+                                    "raw": ref_raw.upper(),
+                                    "norm": ref_norm,
+                                    "is_ref": True,
+                                    "confidence": round(sc_val, 3),
+                                }
         except Exception as exc:
             logger.debug("Scene OCR extraction failed: %s", exc)
         finally:
@@ -312,7 +334,7 @@ def extract_visual_context(
     max_duration_sec: float = 180.0,
     enable_road_class: bool = True,
     enable_ocr: bool = True,
-    ocr_frames: int = 24,
+    ocr_frames: int = 12,
 ) -> dict[str, Any]:
     """Extract Stage 3.5 visual road-class posterior + watermark-free street-sign OCR."""
     t0 = time.perf_counter()
@@ -335,6 +357,74 @@ def extract_visual_context(
         "ocr_tokens": ocr_tokens,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
     }
+
+
+def _token_matches_street(norm_tok: str, is_ref: bool, fold_st: str, comp_st: str) -> bool:
+    """Robustly match a validated OCR sign token against a normalized OSM street/ref string."""
+    if not norm_tok or not fold_st:
+        return False
+    if is_ref:
+        return comp_st == norm_tok or bool(re.search(rf"(?:^|[^a-z0-9]){re.escape(norm_tok)}(?:[^a-z0-9]|$)", comp_st))
+    if _CJK_RE.search(norm_tok):
+        return norm_tok in fold_st
+    if len(norm_tok) >= 5 and norm_tok in fold_st:
+        return True
+    tok_words = [w for w in norm_tok.split(" ") if len(w) >= 4 and w not in _GENERIC_SIGN_STOPWORDS]
+    st_words = set(fold_st.split(" "))
+    if not tok_words or not st_words:
+        return False
+    # Exact or clipped-prefix match of >=2 distinctive words (e.g. "unipero Serra Blvd" -> "Junipero Serra Boulevard"!)
+    matched_words = [
+        w for w in tok_words
+        if len(w) >= 5 and (w in st_words or (len(w) >= 6 and any(w in sw for sw in st_words)))
+    ]
+    if len(matched_words) >= 2:
+        return True
+    if len(tok_words) == 1 and len(tok_words[0]) >= 6 and tok_words[0] in st_words:
+        return True
+    # Single distinctive proper-noun >= 7 chars exact word inside a multi-word OCR read
+    if any(len(w) >= 7 and w in st_words for w in matched_words):
+        return True
+    return False
+
+
+def find_ocr_seed_edges(
+    graph: RoadGraph,
+    visual_context: dict[str, Any] | None,
+    max_frac: float = 0.04,
+) -> np.ndarray:
+    """Return OSM edge IDs matching distinctive watermark-free OCR tokens (empty if generic/ambiguous)."""
+    if not visual_context or graph.num_edges == 0:
+        return np.empty(0, dtype=np.int32)
+    ocr_tokens = visual_context.get("ocr_tokens") or []
+    if not ocr_tokens:
+        return np.empty(0, dtype=np.int32)
+    valid_toks = [
+        (str(t.get("norm") or ""), bool(t.get("is_ref", False)))
+        for t in ocr_tokens
+        if float(t.get("confidence", 0.0)) >= 0.78 and str(t.get("norm") or "")
+    ]
+    if not valid_toks:
+        return np.empty(0, dtype=np.int32)
+
+    # Cache unique street name -> folded/compact form so scanning 500k edges is instant (~20ms)
+    name_cache: dict[str, bool] = {}
+    matched_edges: list[int] = []
+    max_allowed = max(600, int(max_frac * graph.num_edges))
+    for eid, raw_nm in enumerate(graph.edge_names):
+        if not raw_nm:
+            continue
+        hit = name_cache.get(raw_nm)
+        if hit is None:
+            f_st = _fold_text(raw_nm)
+            c_st = _compact_ref(raw_nm)
+            hit = any(_token_matches_street(nt, ir, f_st, c_st) for nt, ir in valid_toks)
+            name_cache[raw_nm] = hit
+        if hit:
+            matched_edges.append(eid)
+            if len(matched_edges) > max_allowed:
+                return np.empty(0, dtype=np.int32)
+    return np.array(matched_edges, dtype=np.int32)
 
 
 def score_candidate_visual_match(
@@ -393,25 +483,7 @@ def score_candidate_visual_match(
                 for orig_st, fold_st, comp_st in folded_streets:
                     if orig_st in seen_streets:
                         continue
-                    hit = False
-                    if is_ref:
-                        # Exact highway/route code match (e.g. 'a5' == 'a5' or word match in 'b 10 / a 5')
-                        if comp_st == norm_tok or re.search(rf"(?:^|\s){re.escape(norm_tok)}(?:\s|$)", comp_st):
-                            hit = True
-                    elif _CJK_RE.search(norm_tok):
-                        if norm_tok in fold_st:
-                            hit = True
-                    else:
-                        # Require distinctive multi-char token match inside the OSM street name
-                        if len(norm_tok) >= 5 and norm_tok in fold_st:
-                            hit = True
-                        else:
-                            # Check if every distinctive token word (>= 5 chars) appears as a whole word
-                            tok_words = [w for w in norm_tok.split(" ") if len(w) >= 5]
-                            st_words = set(fold_st.split(" "))
-                            if tok_words and all(w in st_words for w in tok_words):
-                                hit = True
-                    if hit:
+                    if _token_matches_street(norm_tok, is_ref, fold_st, comp_st):
                         seen_streets.add(orig_st)
                         matched_streets.append(f"{orig_st} ({tok.get('raw', norm_tok)})")
                         ocr_bonus += 3.5 * min(1.0, conf)

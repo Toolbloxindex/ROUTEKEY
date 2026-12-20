@@ -373,7 +373,7 @@ def _match_on_graph_smart(
     result = match_trajectory_to_osm(
         graph=search_graph, timestamps=timestamps, speed_m_s=speed_m_s,
         yaw_rate_rad_s=yaw_rate_rad_s, is_roundabout=is_roundabout, is_tunnel=is_tunnel,
-        beam_width=6000 if proposals else 10000, max_anchors=3 if proposals else 2,
+        beam_width=(9000 if graph.num_edges >= 1_000_000 else 6000) if proposals else 10000, max_anchors=3 if proposals else 2,
         use_road_width_prior=use_road_width_prior, inference_mode=inference_mode,
         top_k=top_k, seed=seed, junction_proposals=proposals, region_num_edges=graph.num_edges,
         visual_context=visual_context,
@@ -751,6 +751,34 @@ async def api_stress_test(req: StressTestRequest) -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=f"Stress test failed: {exc}") from exc
 
 
+def _should_try_alt_optics(match_result: dict[str, Any]) -> bool:
+    """Return True if a zero-download aspect-prior match failed to lock cleanly."""
+    st = str(match_result.get("status_v2") or "")
+    p_null = float((match_result.get("calibration") or {}).get("p_null", 1.0))
+    return st in ("OUT_OF_MAP", "SEARCHING", "MULTI_MODAL_SYMMETRY") or p_null > 0.25
+
+
+def _alt_optics_is_strictly_better(base_res: dict[str, Any], alt_res: dict[str, Any]) -> bool:
+    """Adopt wide-radial zero-download rescue ONLY when it yields a clearly superior calibrated fit."""
+    alt_cands = alt_res.get("candidates") or []
+    if not alt_cands:
+        return False
+    alt_pnull = float((alt_res.get("calibration") or {}).get("p_null", 1.0))
+    if alt_pnull >= 0.40:
+        return False
+    base_cands = base_res.get("candidates") or []
+    if not base_cands:
+        return True
+    base_pnull = float((base_res.get("calibration") or {}).get("p_null", 1.0))
+    alt_sc = float(alt_cands[0].get("score", -999.0))
+    base_sc = float(base_cands[0].get("score", -999.0))
+    if alt_pnull <= base_pnull - 0.15 and alt_sc >= base_sc - 1.0:
+        return True
+    if alt_sc >= base_sc + 4.0 and alt_pnull <= base_pnull + 0.05:
+        return True
+    return False
+
+
 def _run_locate_video_sync(
     graph: RoadGraph,
     input_path: Path,
@@ -764,19 +792,38 @@ def _run_locate_video_sync(
     delete_raw_after: bool = True,
     hfov_deg: float | None = None,
 ) -> tuple[dict[str, Any], Path]:
+    max_dur = float(np.clip(max_duration_sec, 10.0, 300.0))
+    visual_context: dict[str, Any] | None = None
     try:
-        vo = extract_video_motion(
-            video_path=str(input_path),
-            fov_preset=fov_preset,
-            hfov_deg=hfov_deg,
-            privacy_blur=False,
-            target_fps=8.0,
-            max_duration_sec=float(np.clip(max_duration_sec, 10.0, 300.0)),
-            output_preview_path=str(preview_path) if preview_path is not None else None,
-            inference_mode=inference_mode,
-            speed_estimator=speed_estimator,
-            return_extended=True,
-        )
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _run_vis() -> dict[str, Any] | None:
+            if str(inference_mode).strip().lower() == "live":
+                return None
+            try:
+                from driftgeist.visual_rerank import extract_visual_context
+
+                return extract_visual_context(input_path, max_duration_sec=max_dur)
+            except Exception as exc:
+                logger.debug("Visual rerank extraction skipped: %s", exc)
+                return None
+
+        # Extract Stage 3.5 visual context concurrently with VO so wall-clock overhead is ~0s!
+        with ThreadPoolExecutor(max_workers=1) as vis_pool:
+            vis_fut = vis_pool.submit(_run_vis)
+            vo = extract_video_motion(
+                video_path=str(input_path),
+                fov_preset=fov_preset,
+                hfov_deg=hfov_deg,
+                privacy_blur=False,
+                target_fps=8.0,
+                max_duration_sec=max_dur,
+                output_preview_path=str(preview_path) if preview_path is not None else None,
+                inference_mode=inference_mode,
+                speed_estimator=speed_estimator,
+                return_extended=True,
+            )
+            visual_context = vis_fut.result()
 
         if preview_path is not None and preview_path.exists() and preview_path.stat().st_size > 256:
             served_path = _ensure_h264_mp4(preview_path)
@@ -784,18 +831,6 @@ def _run_locate_video_sync(
             served_path = job_dir / "preview.mp4"
             shutil.copyfile(input_path, served_path)
             served_path = _ensure_h264_mp4(served_path)
-
-        visual_context: dict[str, Any] | None = None
-        if str(inference_mode).strip().lower() != "live":
-            try:
-                from driftgeist.visual_rerank import extract_visual_context
-
-                visual_context = extract_visual_context(
-                    input_path,
-                    max_duration_sec=float(np.clip(max_duration_sec, 10.0, 300.0)),
-                )
-            except Exception as exc:
-                logger.debug("Visual rerank extraction skipped: %s", exc)
     finally:
         # Remove raw upload after clean preview transcode so disk cache stays compact
         if delete_raw_after and input_path.exists():
@@ -819,6 +854,31 @@ def _run_locate_video_sync(
         seed=42,
         visual_context=visual_context,
     )
+
+    # Zero-download wide-dashcam rescue when running on aspect_prior (no AnyCalib/DepthPro installed)
+    alt_vo = vo.get("alt_optics_vo")
+    if alt_vo and str(inference_mode).strip().lower() != "live" and _should_try_alt_optics(match_result):
+        alt_res = _match_on_graph_smart(
+            graph=graph,
+            timestamps=alt_vo["timestamps"],
+            speed_m_s=alt_vo["speed_m_s"],
+            yaw_rate_rad_s=alt_vo["yaw_rate_rad_s"],
+            is_roundabout=alt_vo.get("is_roundabout"),
+            is_tunnel=alt_vo.get("is_tunnel"),
+            use_road_width_prior=False,
+            inference_mode=inference_mode,
+            driving_side_hint=ds_clue or None,
+            top_k=5,
+            seed=42,
+            visual_context=visual_context,
+        )
+        if _alt_optics_is_strictly_better(match_result, alt_res):
+            match_result = alt_res
+            if isinstance(vo.get("meta"), dict):
+                vo["meta"]["hfov_deg"] = alt_vo["hfov_deg"]
+            if isinstance(vo.get("vo_v2"), dict):
+                vo["vo_v2"]["fov_source"] = alt_vo["fov_source"]
+                vo["vo_v2"]["k1_est"] = alt_vo["k1_est"]
 
     return (
         {

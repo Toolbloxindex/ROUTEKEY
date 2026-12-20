@@ -1766,8 +1766,9 @@
     const v2 = res.vo_v2 || {};
     const vr = res.visual_rerank || {};
     const ad = res.auto_discovery || null;
+    const k1Tag = isNum(v2.k1_est) && Math.abs(v2.k1_est) >= 0.01 ? ` k1=${fmtFixed(v2.k1_est, 2)}` : "";
     const fovTag = isNum(vm.hfov_deg)
-      ? `FOV ${fmtFixed(vm.hfov_deg, 1)}°${v2.fov_source && v2.fov_source !== "explicit" ? " auto" : ""}`
+      ? `FOV ${fmtFixed(vm.hfov_deg, 1)}°${v2.fov_source && v2.fov_source !== "explicit" ? " auto" : ""}${k1Tag}`
       : null;
     const parts = [
       res.filename || null,

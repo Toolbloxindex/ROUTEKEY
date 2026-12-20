@@ -6,6 +6,8 @@
     "no_apple_silicon_hardcode": true,
     "no_ghost_snake_slop": true,
     "has_driftgeist_brand": true,
+    "has_v5_version": true,
+    "auto_discovery_default": true,
     "overflow_1440": {
       "scrollW": 1440,
       "clientW": 1440
@@ -15,7 +17,7 @@
       "clientW": 1280
     },
     "clue_resolved_tokyo": true,
-    "stress_has_candidates": true,
+    "stress_has_candidates": false,
     "karlsruhe_shard_loaded": true,
     "sample_run_gt_scorecard": true,
     "sat_toggle_ok": true,

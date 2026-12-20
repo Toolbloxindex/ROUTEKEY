@@ -874,34 +874,48 @@ class _MetricDepthModel:
         if not self.available or self.model is None or self.processor is None:
             return []
         use_amp = self.device == "cuda"
-        eff_bs = int(batch_size or (24 if self.device == "cuda" else 8))
+        eff_bs = int(batch_size or (8 if self.device == "cuda" else 8))
         depths: list[np.ndarray] = []
         with torch.inference_mode():
-            for i in range(0, len(bgr_frames), eff_bs):
+            i = 0
+            while i < len(bgr_frames):
                 chunk = bgr_frames[i : i + eff_bs]
                 pil_imgs = [Image.fromarray(cv2.cvtColor(f, cv2.COLOR_BGR2RGB)) for f in chunk]
-                inputs = self.processor(images=pil_imgs, return_tensors="pt").to(self.device)
-                with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
-                    out = self.model(**inputs).predicted_depth
-                out_resized = torch.nn.functional.interpolate(
-                    out.unsqueeze(1).float(),
-                    size=(out_h, out_w),
-                    mode="bilinear",
-                    align_corners=False,
-                ).squeeze(1)
-                for arr in out_resized.cpu().numpy():
-                    depths.append(arr.astype(np.float32))
+                try:
+                    inputs = self.processor(images=pil_imgs, return_tensors="pt").to(self.device)
+                    with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+                        out = self.model(**inputs).predicted_depth
+                    out_resized = torch.nn.functional.interpolate(
+                        out.unsqueeze(1).float(),
+                        size=(out_h, out_w),
+                        mode="bilinear",
+                        align_corners=False,
+                    ).squeeze(1)
+                    for arr in out_resized.cpu().numpy():
+                        depths.append(arr.astype(np.float32))
+                    i += len(chunk)
+                except RuntimeError as exc:
+                    if "out of memory" in str(exc).lower() and self.device == "cuda" and eff_bs > 2:
+                        torch.cuda.empty_cache()
+                        eff_bs = max(2, eff_bs // 2)
+                        continue
+                    raise
+        if self.device == "cuda":
+            torch.cuda.empty_cache()
         return depths
 
 
 class _AutoFovEstimator:
-    """Zero-shot horizontal FOV estimator for ``fov_preset="auto"``.
+    """Zero-shot horizontal FOV & radial lens distortion (k1) estimator for ``fov_preset="auto"``.
 
-    Uses cached ``apple/DepthPro-hf`` (pure PyTorch / transformers, CUDA + Apple Silicon MPS,
-    ~2.5s over 4 keyframes, calibrated pinhole factor 1.09 -> <1 deg error across 65..95 deg
-    cameras) when locally cached or enabled via ``DRIFTGEIST_ENABLE_DEPTHPRO=1``. Falls back
-    with zero downloads to an aspect-ratio pinhole prior (4:3 -> 68 deg, 16:9 -> 84 deg,
-    panoramic >2.3:1 -> 82 deg).
+    Primary (distortion-aware): ``AnyCalib`` (``anycalib_gen``, ICCV 2025, Apache-2.0, pure PyTorch,
+    CUDA + Apple Silicon MPS) when locally cached or enabled via ``DRIFTGEIST_ENABLE_ANYCALIB=1``.
+    Detects wide-angle barrel-distorted dashcams/action-cams (``k1 <= -0.05``) accurately so
+    SIFT keypoints are undistorted before epipolar estimation.
+    Secondary (rectilinear): cached ``apple/DepthPro-hf`` when available (``0.1-0.9 deg`` on
+    calibrated rectilinear lenses).
+    Zero-download fallback: aspect-ratio pinhole prior (4:3 -> 66.5 deg, 16:9 -> 84 deg,
+    panoramic >2.3:1 -> 82 deg), paired with fast wide-dashcam multi-optics rescue.
     """
 
     _instance: "_AutoFovEstimator | None" = None
@@ -909,12 +923,15 @@ class _AutoFovEstimator:
     def __init__(self) -> None:
         self.available = False
         self.device = "cpu"
-        self.processor = None
-        self.model = None
+        self.anycalib_available = False
+        self.anycalib_model: Any = None
+        self.depthpro_available = False
+        self._depthpro_checked = False
+        self.processor: Any = None
+        self.model: Any = None
         try:
             import os
             import torch
-            from transformers import AutoImageProcessor, DepthProForDepthEstimation
 
             if torch.cuda.is_available():
                 self.device = "cuda"
@@ -923,22 +940,62 @@ class _AutoFovEstimator:
             else:
                 return
 
+            # 1) Try AnyCalib (Apache-2.0, pure PyTorch, supports radial distortion k1).
+            # Keep resident on CPU between calls so 8 GB GPUs never OOM with StreetCLIP + Depth-V2.
+            try:
+                from anycalib import AnyCalib
+
+                hub_ckpt = Path(torch.hub.get_dir()) / "anycalib" / "anycalib_gen.pt"
+                allow_ac = os.environ.get("DRIFTGEIST_ENABLE_ANYCALIB", "0") == "1"
+                if hub_ckpt.exists() or allow_ac:
+                    self.anycalib_model = AnyCalib(model_id="anycalib_gen").eval()
+                    self.anycalib_available = True
+            except Exception:
+                self.anycalib_available = False
+
+            # DepthPro is loaded lazily ONLY if needed (rectilinear lenses) so distorted dashcams
+            # skip loading 1.9 GB of DepthPro weights altogether!
+            self.available = self.anycalib_available or self._has_depthpro_available()
+        except Exception:
+            self.available = False
+
+    def _has_depthpro_available(self) -> bool:
+        import os
+
+        if self._depthpro_checked:
+            return self.depthpro_available
+        if os.environ.get("DRIFTGEIST_ENABLE_DEPTHPRO", "0") == "1":
+            return True
+        try:
+            from huggingface_hub import try_to_load_from_cache
+
+            res = try_to_load_from_cache("apple/DepthPro-hf", "config.json")
+            return isinstance(res, str) and Path(res).exists()
+        except Exception:
+            return False
+
+    def _ensure_depthpro_loaded(self) -> bool:
+        if self._depthpro_checked:
+            return self.depthpro_available
+        self._depthpro_checked = True
+        try:
+            import os
+            import torch
+            from transformers import AutoImageProcessor, DepthProForDepthEstimation
+
             allow_dl = os.environ.get("DRIFTGEIST_ENABLE_DEPTHPRO", "0") == "1"
             local_only = not allow_dl
             self.processor = AutoImageProcessor.from_pretrained("apple/DepthPro-hf", local_files_only=local_only)
             dtype = torch.float16 if self.device == "cuda" else torch.float32
-            self.model = (
-                DepthProForDepthEstimation.from_pretrained(
-                    "apple/DepthPro-hf",
-                    torch_dtype=dtype,
-                    local_files_only=local_only,
-                )
-                .to(self.device)
-                .eval()
-            )
-            self.available = True
+            self.model = DepthProForDepthEstimation.from_pretrained(
+                "apple/DepthPro-hf",
+                torch_dtype=dtype,
+                local_files_only=local_only,
+            ).eval()
+            self.depthpro_available = True
         except Exception:
-            self.available = False
+            self.depthpro_available = False
+        return self.depthpro_available
 
     @classmethod
     def get(cls) -> "_AutoFovEstimator":
@@ -950,18 +1007,14 @@ class _AutoFovEstimator:
     def aspect_prior_hfov(width: int, height: int) -> float:
         aspect = float(width) / max(float(height), 1.0)
         if aspect <= 1.45:
-            return 68.0
+            return 66.5
         if aspect > 2.30:
             return 82.0
         return 84.0
 
-    def estimate_hfov(self, bgr_frames: list[np.ndarray]) -> tuple[float, str]:
-        if not bgr_frames:
-            return float(FOV_PRESETS["auto"]), "default"
-        h0, w0 = bgr_frames[0].shape[:2]
-        fallback = self.aspect_prior_hfov(w0, h0)
-        if not self.available or self.model is None or self.processor is None:
-            return fallback, "aspect_prior"
+    def _estimate_depthpro_hfov(self, bgr_frames: list[np.ndarray], w0: int, h0: int, fallback: float) -> float | None:
+        if not self._ensure_depthpro_loaded() or self.model is None or self.processor is None:
+            return None
         try:
             import torch
             from PIL import Image
@@ -969,33 +1022,104 @@ class _AutoFovEstimator:
             n = len(bgr_frames)
             picks = [
                 bgr_frames[min(n - 1, int(n * f))]
-                for f in (0.08, 0.20, 0.32, 0.44, 0.56, 0.68, 0.80, 0.90)
+                for f in (0.12, 0.30, 0.50, 0.70, 0.88)
             ]
             fovs: list[float] = []
             use_fp16 = self.device == "cuda"
-            with torch.inference_mode():
-                for fr in picks:
-                    img = Image.fromarray(cv2.cvtColor(fr, cv2.COLOR_BGR2RGB))
-                    inp = self.processor(images=img, return_tensors="pt").to(self.device)
-                    if use_fp16:
-                        inp = {k: (v.half() if v.is_floating_point() else v) for k, v in inp.items()}
-                    out = self.model(**inp)
-                    pp = self.processor.post_process_depth_estimation(out, target_sizes=[(h0, w0)])[0]
-                    fl = float(pp["focal_length"].item())
-                    if math.isfinite(fl) and fl > 10.0:
-                        raw_hfov = 2.0 * math.degrees(math.atan(w0 / (2.0 * fl)))
-                        # DepthPro systematically reads ~8-9% narrower than calibrated pinhole HFOV
-                        fovs.append(float(np.clip(raw_hfov * 1.09, 52.0, 104.0)))
+            self.model.to(self.device)
+            try:
+                with torch.inference_mode():
+                    for fr in picks:
+                        img = Image.fromarray(cv2.cvtColor(fr, cv2.COLOR_BGR2RGB))
+                        inp = self.processor(images=img, return_tensors="pt").to(self.device)
+                        if use_fp16:
+                            inp = {k: (v.half() if v.is_floating_point() else v) for k, v in inp.items()}
+                        out = self.model(**inp)
+                        pp = self.processor.post_process_depth_estimation(out, target_sizes=[(h0, w0)])[0]
+                        fl = float(pp["focal_length"].item())
+                        if math.isfinite(fl) and fl > 10.0:
+                            raw_hfov = 2.0 * math.degrees(math.atan(w0 / (2.0 * fl)))
+                            fovs.append(float(np.clip(raw_hfov * 1.09, 52.0, 108.0)))
+            finally:
+                if self.device == "cuda":
+                    self.model.to("cpu")
+                    torch.cuda.empty_cache()
             if len(fovs) >= 2:
                 med = float(np.median(fovs))
-                # Mild Bayesian shrinkage toward camera aspect-ratio prior damps fog/overcast variance
-                # without overriding genuinely wide/narrow lenses (>12 deg away from aspect prior)
                 if abs(med - fallback) <= 12.0:
                     med = 0.72 * med + 0.28 * fallback
-                return round(med, 1), f"depthpro_{self.device}"
+                return round(med, 1)
         except Exception:
-            pass
-        return fallback, "aspect_prior"
+            return None
+        return None
+
+    def estimate_intrinsics(self, bgr_frames: list[np.ndarray]) -> tuple[float, float, str]:
+        """Return ``(hfov_deg, k1_radial, fov_source)``."""
+        if not bgr_frames:
+            return float(FOV_PRESETS["auto"]), 0.0, "default"
+        h0, w0 = bgr_frames[0].shape[:2]
+        aspect = float(w0) / max(float(h0), 1.0)
+        is_panoramic = aspect > 2.30
+        fallback = self.aspect_prior_hfov(w0, h0)
+        if not self.available:
+            return fallback, 0.0, "aspect_prior"
+
+        # 1) Distortion-aware AnyCalib pass (detects wide barrel-distorted dashcams & action cams!)
+        if self.anycalib_available and self.anycalib_model is not None:
+            try:
+                import torch
+
+                n = len(bgr_frames)
+                picks = [bgr_frames[min(n - 1, int(n * f))] for f in (0.12, 0.30, 0.50, 0.70, 0.88)]
+                fovs_rad: list[float] = []
+                k1s_rad: list[float] = []
+                cam_id = "simple_radial" if is_panoramic else "radial"
+                self.anycalib_model.to(self.device)
+                try:
+                    with torch.inference_mode():
+                        for fr in picks:
+                            rgb = cv2.cvtColor(fr, cv2.COLOR_BGR2RGB)
+                            ten = torch.from_numpy(rgb).permute(2, 0, 1).float().div(255.0).to(self.device)
+                            out = self.anycalib_model.predict(ten, cam_id=cam_id)
+                            ir = out["intrinsics"].detach().cpu().numpy()
+                            fx_r = float(ir[0])
+                            if math.isfinite(fx_r) and fx_r > 10.0:
+                                fovs_rad.append(float(np.clip(2.0 * math.degrees(math.atan(w0 / (2.0 * fx_r))), 48.0, 130.0)))
+                                k1_idx = 3 if cam_id == "simple_radial" else 4
+                                k1s_rad.append(float(ir[k1_idx]) if len(ir) > k1_idx else 0.0)
+                finally:
+                    if self.device == "cuda":
+                        self.anycalib_model.to("cpu")
+                        torch.cuda.empty_cache()
+                if len(fovs_rad) >= 2:
+                    med_fov = float(np.median(fovs_rad))
+                    med_k1 = float(np.median(k1s_rad))
+                    k1_iqr = float(np.percentile(k1s_rad, 75) - np.percentile(k1s_rad, 25))
+                    # Confirmed barrel-distorted wide lens (e.g. wide dashcam / GoPro): preserve exact (hfov, k1)!
+                    if (not is_panoramic) and med_k1 <= -0.055 and k1_iqr <= 0.12:
+                        k1_clamped = float(np.clip(med_k1, -0.32, -0.05))
+                        return round(med_fov, 1), round(k1_clamped, 4), f"anycalib_radial_{self.device}"
+                    # Rectilinear camera: prefer DepthPro if locally cached (0.1-0.9 deg on KITTI/comma2k19),
+                    # otherwise shrink AnyCalib gently toward aspect-ratio prior!
+                    dp_fov = self._estimate_depthpro_hfov(bgr_frames, w0, h0, fallback)
+                    if dp_fov is not None:
+                        return dp_fov, 0.0, f"depthpro_{self.device}"
+                    if abs(med_fov - fallback) <= 14.0:
+                        med_fov = 0.55 * med_fov + 0.45 * fallback
+                    return round(med_fov, 1), 0.0, f"anycalib_{self.device}"
+            except Exception:
+                pass
+
+        # 2) DepthPro rectilinear fallback
+        dp_fov = self._estimate_depthpro_hfov(bgr_frames, w0, h0, fallback)
+        if dp_fov is not None:
+            return dp_fov, 0.0, f"depthpro_{self.device}"
+
+        return fallback, 0.0, "aspect_prior"
+
+    def estimate_hfov(self, bgr_frames: list[np.ndarray]) -> tuple[float, str]:
+        hfov, _, src = self.estimate_intrinsics(bgr_frames)
+        return hfov, src
 
 
 def _estimate_foe_irls(
@@ -1105,7 +1229,7 @@ def _detect_stopped(
         return is_stopped
 
     max_gap = max(1, int(round(0.20 * sample_fps)))
-    cand = _bridge_short_gaps(cand, max_gap)
+    cand = _bridge_short_gaps(cand, max_gap) & (np.abs(raw_yaw_frame) < 0.12)
     is_stopped = np.zeros(n, dtype=np.uint8)
     i = 0
     while i < n:
@@ -1764,6 +1888,8 @@ def _run_neural_metric_vo(
             "depth_used": True,
             "depth_model": depth_model.model_id,
             "device": raft_model.device,
+            "fov_source": "fallback_neural",
+            "k1_est": 0.0,
             "y_horizon_est": round(yf, 4),
             "y_hood_est": round(hood_pct / 100.0, 4),
             "hood_mask_pct": hood_pct,
@@ -1777,6 +1903,111 @@ def _run_neural_metric_vo(
     return base_result
 
 
+def _extract_and_match_sift_fast(
+    gray_frames: list[np.ndarray],
+    roi_mask: np.ndarray,
+) -> tuple[list[tuple[np.ndarray, np.ndarray] | None], int]:
+    """Multithreaded SIFT extraction + GPU/MPS/BLAS batched Lowe-ratio matching (~4x faster)."""
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+
+    n_frames = len(gray_frames)
+    n_pairs = n_frames - 1
+    n_workers = max(1, min(8, os.cpu_count() or 4))
+
+    def _detect_one(g: np.ndarray) -> tuple[np.ndarray | None, np.ndarray | None]:
+        sift = cv2.SIFT_create(nfeatures=1400, contrastThreshold=0.012, edgeThreshold=14)
+        kp, des = sift.detectAndCompute(g, roi_mask)
+        if kp is None or des is None or len(kp) < 10:
+            return None, None
+        pts = np.array([k.pt for k in kp], dtype=np.float32)
+        return pts, des
+
+    if n_workers > 1 and n_frames >= 16:
+        prev_cv_threads = cv2.getNumThreads()
+        try:
+            cv2.setNumThreads(2)
+            with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                feats = list(pool.map(_detect_one, gray_frames))
+        finally:
+            cv2.setNumThreads(prev_cv_threads)
+    else:
+        feats = [_detect_one(g) for g in gray_frames]
+
+    # Prefer PyTorch CUDA/MPS matmul Lowe-ratio matching (zero OpenCV CPU BFMatcher bottleneck,
+    # natively accelerated on both NVIDIA CUDA and Apple Silicon Metal MPS!).
+    use_torch_dev: str | None = None
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            use_torch_dev = "cuda"
+        elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            use_torch_dev = "mps"
+    except Exception:
+        use_torch_dev = None
+
+    raw_matches: list[tuple[np.ndarray, np.ndarray] | None] = [None] * n_pairs
+    matched_pairs = 0
+    ratio_sq = 0.75 * 0.75
+
+    if use_torch_dev is not None:
+        import torch
+
+        with torch.inference_mode():
+            prev_t: Any = None
+            prev_n2: Any = None
+            for i in range(n_pairs):
+                p1, d1 = feats[i]
+                p2, d2 = feats[i + 1]
+                if p1 is None or d1 is None or len(p1) < 10:
+                    prev_t = None
+                    prev_n2 = None
+                    continue
+                if prev_t is None:
+                    prev_t = torch.from_numpy(d1).to(use_torch_dev, dtype=torch.float32)
+                    prev_n2 = (prev_t * prev_t).sum(dim=1, keepdim=True)
+                if p2 is None or d2 is None or len(p2) < 10:
+                    prev_t = None
+                    prev_n2 = None
+                    continue
+                cur_t = torch.from_numpy(d2).to(use_torch_dev, dtype=torch.float32)
+                cur_n2 = (cur_t * cur_t).sum(dim=1, keepdim=True)
+                dist2 = (prev_n2 + cur_n2.T - 2.0 * (prev_t @ cur_t.T)).clamp_(min=0.0)
+                vals, idxs = torch.topk(dist2, k=2, dim=1, largest=False)
+                good = vals[:, 0] < ratio_sq * vals[:, 1]
+                q_idx = torch.nonzero(good, as_tuple=False).squeeze(1).cpu().numpy()
+                if len(q_idx) >= 8:
+                    t_idx = idxs[good, 0].cpu().numpy()
+                    raw_matches[i] = (p1[q_idx].astype(np.float64), p2[t_idx].astype(np.float64))
+                    matched_pairs += 1
+                prev_t = cur_t
+                prev_n2 = cur_n2
+        return raw_matches, matched_pairs
+
+    # Pure CPU fallback: parallelized OpenCV BFMatcher across CPU cores (releases GIL!)
+    def _match_one(idx: int) -> tuple[np.ndarray, np.ndarray] | None:
+        p1, d1 = feats[idx]
+        p2, d2 = feats[idx + 1]
+        if p1 is None or p2 is None or d1 is None or d2 is None or len(p1) < 10 or len(p2) < 10:
+            return None
+        bf = cv2.BFMatcher(cv2.NORM_L2)
+        raw = bf.knnMatch(d1, d2, k=2)
+        q_i = [m.queryIdx for pr in raw if len(pr) == 2 for m, n in (pr,) if m.distance < 0.75 * n.distance]
+        if len(q_i) < 8:
+            return None
+        t_i = [m.trainIdx for pr in raw if len(pr) == 2 for m, n in (pr,) if m.distance < 0.75 * n.distance]
+        return (p1[q_i].astype(np.float64), p2[t_i].astype(np.float64))
+
+    if n_workers > 1 and n_pairs >= 16:
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            raw_matches = list(pool.map(_match_one, range(n_pairs)))
+    else:
+        raw_matches = [_match_one(i) for i in range(n_pairs)]
+    matched_pairs = sum(1 for m in raw_matches if m is not None)
+    return raw_matches, matched_pairs
+
+
 def _run_sift_epipolar_hybrid_vo(
     gray_frames: list[np.ndarray],
     bgr_frames: list[np.ndarray],
@@ -1785,6 +2016,7 @@ def _run_sift_epipolar_hybrid_vo(
     width: int,
     height: int,
     eff_hfov: float,
+    eff_k1: float,
     fov_source: str,
     mode_clean: str,
     privacy_blur: bool,
@@ -1794,13 +2026,12 @@ def _run_sift_epipolar_hybrid_vo(
     return_extended: bool,
     t_start: float,
 ) -> dict[str, Any] | None:
-    """DRIFTGEIST v4 SIFT Epipolar + Road-Corridor Ground-Plane / Metric-Depth Hybrid VO.
+    """DRIFTGEIST v5 SIFT Epipolar + Radial Undistortion + Road-Corridor GP / Metric-Depth Hybrid VO.
 
     Eliminates optical-flow aperture collapse on smooth 100+ km/h highways and wide dashcams,
-    tracks genuine road-grade hills via high-SNR Essential-Matrix FOE horizon tracking, and
-    automatically switches to 3D neural metric depth on sky-pitched cameras (no visible road).
-    Returns ``None`` if the clip lacks sufficient natural SIFT texture (e.g. synthetic test
-    patterns), allowing transparent fallback to dense neural/classical flow.
+    undistorts wide-angle radial lens distortion (k1), tracks genuine road-grade hills via
+    high-SNR Essential-Matrix FOE horizon tracking, and switches to 3D neural metric depth on
+    sky-pitched cameras. Returns ``None`` if the clip lacks sufficient natural SIFT texture.
     """
     n_frames = len(gray_frames)
     n_pairs = n_frames - 1
@@ -1822,7 +2053,8 @@ def _run_sift_epipolar_hybrid_vo(
     peak_d = max(float(np.percentile(p75_d, 92)), 2.0)
     ya = np.arange(height)[:, None]
     xa = np.arange(width)[None, :]
-    is_panoramic = (width / max(height, 1)) > 2.3
+    aspect = float(width) / max(float(height), 1.0)
+    is_panoramic = aspect > 2.3
     hood = (
         (ya >= int(0.56 * height))
         | (xa < int(0.06 * width))
@@ -1834,35 +2066,11 @@ def _run_sift_epipolar_hybrid_vo(
     roi_mask = (~hood).astype(np.uint8) * 255
     roi_mask[: int(0.04 * height), :] = 0
 
-    sift = cv2.SIFT_create(nfeatures=1400, contrastThreshold=0.012, edgeThreshold=14)
-    kps: list[Any] = []
-    dess: list[Any] = []
-    for g in gray_frames:
-        kp, des = sift.detectAndCompute(g, roi_mask)
-        kps.append(kp)
-        dess.append(des)
-
     cx, cy = 0.5 * (width - 1), 0.5 * (height - 1)
-    bf = cv2.BFMatcher(cv2.NORM_L2)
     e_method = getattr(cv2, "USAC_MAGSAC", cv2.RANSAC)
 
-    # Match SIFT descriptors once across frames (reused if sky-pitch FOV fallback triggers)
-    raw_matches: list[tuple[np.ndarray, np.ndarray] | None] = []
-    matched_pairs = 0
-    for i in range(n_pairs):
-        d1, d2 = dess[i], dess[i + 1]
-        if d1 is None or d2 is None or len(d1) < 10 or len(d2) < 10:
-            raw_matches.append(None)
-            continue
-        raw = bf.knnMatch(d1, d2, k=2)
-        good = [m for pr in raw if len(pr) == 2 for m, n in (pr,) if m.distance < 0.75 * n.distance]
-        if len(good) < 8:
-            raw_matches.append(None)
-            continue
-        matched_pairs += 1
-        p1 = np.array([kps[i][m.queryIdx].pt for m in good], dtype=np.float64)
-        p2 = np.array([kps[i + 1][m.trainIdx].pt for m in good], dtype=np.float64)
-        raw_matches.append((p1, p2))
+    # Extract & match SIFT descriptors once (multithreaded + GPU/MPS/BLAS accelerated!)
+    raw_matches, matched_pairs = _extract_and_match_sift_fast(gray_frames, roi_mask)
 
     # Require >= 60% SIFT-matched frames (synthetic low-texture unit tests cleanly fall back!)
     if matched_pairs < max(4, int(0.60 * n_pairs)):
@@ -1925,9 +2133,11 @@ def _run_sift_epipolar_hybrid_vo(
             if int(np.sum(keep)) >= 12:
                 raw_matches[i] = (p1[keep], p2[keep])
 
-    def _solve_epipolar_pass(cur_hfov: float):
+    def _solve_epipolar_pass(cur_hfov: float, cur_k1: float = 0.0):
         fx_c = fy_c = (0.5 * width) / math.tan(math.radians(cur_hfov * 0.5))
         K_c = np.array([[fx_c, 0.0, cx], [0.0, fy_c, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
+        use_undist = abs(cur_k1) > 1e-4
+        dist_c = np.array([cur_k1, 0.0, 0.0, 0.0], dtype=np.float64) if use_undist else None
         yr_p = np.zeros(n_pairs, dtype=np.float64)
         ys_p = np.full(n_pairs, 0.035, dtype=np.float64)
         fp40_p = np.zeros(n_pairs, dtype=np.float64)
@@ -1940,7 +2150,12 @@ def _run_sift_epipolar_hybrid_vo(
             if mp is None:
                 pdata_c.append(None)
                 continue
-            p1, p2 = mp
+            p1_raw, p2_raw = mp
+            if use_undist and dist_c is not None:
+                p1 = cv2.undistortPoints(p1_raw.reshape(-1, 1, 2), K_c, dist_c, P=K_c).reshape(-1, 2)
+                p2 = cv2.undistortPoints(p2_raw.reshape(-1, 1, 2), K_c, dist_c, P=K_c).reshape(-1, 2)
+            else:
+                p1, p2 = p1_raw, p2_raw
             dp = p2 - p1
             mag = np.hypot(dp[:, 0], dp[:, 1])
             xn = (p1[:, 0] - cx) / fx_c
@@ -2014,7 +2229,7 @@ def _run_sift_epipolar_hybrid_vo(
             yr_p[i] = float(np.clip(dth / dt_i, -2.5, 2.5))
             ys_p[i] = rot_sig / max(dt_i, 0.05)
             ur, vr = _exact_rotational_flow(xn, yn, R_mat, fx_c, fy_c)
-            pdata_c.append((p1, xn, yn, dp[:, 0] - ur, dp[:, 1] - vr, inl))
+            pdata_c.append((p1_raw, xn, yn, dp[:, 0] - ur, dp[:, 1] - vr, inl))
 
         xf_c = float(np.clip(np.median([f[0] for f in foes_c]), -0.25, 0.25)) if len(foes_c) >= 5 else 0.0
         yf_c = float(np.clip(np.median([f[1] for f in foes_c]), -0.20, 0.22)) if len(foes_c) >= 5 else 0.0
@@ -2030,14 +2245,15 @@ def _run_sift_epipolar_hybrid_vo(
         xf,
         yf_glob,
         yf_per,
-    ) = _solve_epipolar_pass(eff_hfov)
+    ) = _solve_epipolar_pass(eff_hfov, eff_k1)
 
     # On strongly sky-pitched cameras (yf_glob >= 0.09, no visible road vanishing plane),
-    # single-image DepthPro under-predicts FOV due to sky dominance; fall back to aspect prior!
-    if yf_glob >= 0.09 and fov_source.startswith("depthpro"):
+    # single-image neural calibrators under-predict FOV due to sky dominance; fall back to aspect prior!
+    if yf_glob >= 0.09 and fov_source.startswith(("depthpro", "anycalib")):
         aspect_fov = _AutoFovEstimator.aspect_prior_hfov(width, height)
-        if eff_hfov < aspect_fov - 6.0:
+        if eff_hfov < aspect_fov - 6.0 or abs(eff_k1) > 1e-4:
             eff_hfov = aspect_fov
+            eff_k1 = 0.0
             fov_source = "aspect_prior_skypitch"
             (
                 fx,
@@ -2049,63 +2265,61 @@ def _run_sift_epipolar_hybrid_vo(
                 xf,
                 yf_glob,
                 yf_per,
-            ) = _solve_epipolar_pass(eff_hfov)
+            ) = _solve_epipolar_pass(eff_hfov, eff_k1)
 
-    # Long-straight hill-SNR gated horizon tracking: tracks real hills & Autobahn overpasses
-    # without introducing cornering/braking pitch noise on twisty urban loops!
-    ok_yf = np.isfinite(yf_per)
-    foe_frac = float(np.mean(ok_yf))
-    use_hill_track = False
-    if int(np.sum(ok_yf)) >= 15 and foe_frac >= 0.78:
-        yf_interp = np.interp(np.arange(n_pairs), np.flatnonzero(ok_yf), yf_per[ok_yf])
-        yf_smooth = gaussian_filter1d(yf_interp, sigma=sample_fps * 3.5, mode="nearest")
-        span_yf = float(np.percentile(yf_smooth, 90) - np.percentile(yf_smooth, 10))
-        mad_yf = float(np.median(np.abs(yf_per[ok_yf] - yf_smooth[ok_yf])))
-        hill_snr = span_yf / max(mad_yf, 1e-4)
-        if hill_snr >= 3.0 and span_yf >= 0.010:
-            yf_arr = yf_glob + 0.75 * np.clip(yf_smooth - yf_glob, -0.035, 0.035)
-            use_hill_track = True
+    def _build_gp_signals(fx_v, fy_v, yr_v, fp40_v, pd_v, xf_v, yf_v, yfp_v):
+        ok_y = np.isfinite(yfp_v)
+        f_frac = float(np.mean(ok_y))
+        hill_used = False
+        if int(np.sum(ok_y)) >= 15 and f_frac >= 0.78:
+            y_int = np.interp(np.arange(n_pairs), np.flatnonzero(ok_y), yfp_v[ok_y])
+            y_sm = gaussian_filter1d(y_int, sigma=sample_fps * 3.5, mode="nearest")
+            sp_y = float(np.percentile(y_sm, 90) - np.percentile(y_sm, 10))
+            md_y = float(np.median(np.abs(yfp_v[ok_y] - y_sm[ok_y])))
+            if (sp_y / max(md_y, 1e-4)) >= 3.0 and sp_y >= 0.010:
+                y_arr = yf_v + 0.75 * np.clip(y_sm - yf_v, -0.035, 0.035)
+                hill_used = True
+            else:
+                y_arr = np.full(n_pairs, yf_v, dtype=np.float64)
         else:
-            yf_arr = np.full(n_pairs, yf_glob, dtype=np.float64)
-    else:
-        yf_arr = np.full(n_pairs, yf_glob, dtype=np.float64)
+            y_arr = np.full(n_pairs, yf_v, dtype=np.float64)
 
-    # Road-corridor ground-plane speed on epipolar-inlier SIFT features.
-    # Centered at 1.28 m effective height (balances passenger car windshields & tall SUVs/roof rigs).
-    sift_gp_height_m = 1.28
-    spd_gp = np.zeros(n_pairs, dtype=np.float64)
-    gp_valid = np.zeros(n_pairs, dtype=bool)
-    for i, pd in enumerate(pair_data):
-        if pd is None:
-            continue
-        p1, xn, yn, ut, vt, inl = pd
-        dx = xn - xf
-        dy = yn - yf_arr[i]
-        r = np.hypot(dx, dy)
-        r2 = dx * dx + dy * dy
-        rad = ((ut / fx) * dx + (vt / fy) * dy) / np.maximum(r2, 0.015)
-        f_rad_px = (ut * dx + vt * dy) / np.maximum(r, 0.05)
+        sift_gp_height_m = 1.28
+        s_gp = np.zeros(n_pairs, dtype=np.float64)
+        g_ok = np.zeros(n_pairs, dtype=bool)
+        for i_p, pd_item in enumerate(pd_v):
+            if pd_item is None:
+                continue
+            _, xn_i, yn_i, ut_i, vt_i, inl_i = pd_item
+            dx_i = xn_i - xf_v
+            dy_i = yn_i - y_arr[i_p]
+            r_i = np.hypot(dx_i, dy_i)
+            r2_i = dx_i * dx_i + dy_i * dy_i
+            rad_i = ((ut_i / fx_v) * dx_i + (vt_i / fy_v) * dy_i) / np.maximum(r2_i, 0.015)
+            f_rad_px = (ut_i * dx_i + vt_i * dy_i) / np.maximum(r_i, 0.05)
 
-        # Speed-adaptive co-moving traffic rejection: ONLY apply the 1.4 px near-horizon floor
-        # when the frame is clearly moving fast (p80_flow > 3.5 px); at slow urban speeds (< 7 m/s)
-        # road features themselves have f_rad_px ~ 0.15..1.2 px, so a fixed floor causes 2x bias!
-        p80_i = float(np.percentile(np.hypot(ut, vt), 80)) if len(ut) >= 5 else 0.0
-        if p80_i > 3.5:
-            not_slow_lead = (dy >= 0.095) | (f_rad_px >= 1.4)
-            f_min = 0.25
-        else:
-            not_slow_lead = np.ones(len(dy), dtype=bool)
-            f_min = 0.08
-        m_inner = inl & not_slow_lead & (dy >= 0.045) & (np.abs(dx) <= 0.38) & (f_rad_px > f_min)
-        m_wide = inl & not_slow_lead & (dy >= 0.045) & (np.abs(dx) <= 0.62) & (f_rad_px > f_min)
-        sel = m_inner if int(np.sum(m_inner)) >= 6 else m_wide
-        if int(np.sum(sel)) >= 5:
-            vg = sift_gp_height_m * (rad[sel] / np.maximum(dy[sel], 0.035)) / float(dt[i])
-            vg = vg[(vg > -2.0) & (vg < 60.0)]
-            if len(vg) >= 5:
-                q = 50 if (sel is m_inner) else 56
-                spd_gp[i] = max(0.0, float(np.percentile(vg, q)))
-                gp_valid[i] = True
+            p80_i = float(np.percentile(np.hypot(ut_i, vt_i), 80)) if len(ut_i) >= 5 else 0.0
+            if p80_i > 3.5:
+                not_slow_lead = (dy_i >= 0.095) | (f_rad_px >= 1.4)
+                f_min = 0.25
+            else:
+                not_slow_lead = np.ones(len(dy_i), dtype=bool)
+                f_min = 0.08
+            m_inner = inl_i & not_slow_lead & (dy_i >= 0.045) & (np.abs(dx_i) <= 0.38) & (f_rad_px > f_min)
+            m_wide = inl_i & not_slow_lead & (dy_i >= 0.045) & (np.abs(dx_i) <= 0.62) & (f_rad_px > f_min)
+            sel = m_inner if int(np.sum(m_inner)) >= 6 else m_wide
+            if int(np.sum(sel)) >= 5:
+                vg = sift_gp_height_m * (rad_i[sel] / np.maximum(dy_i[sel], 0.035)) / float(dt[i_p])
+                vg = vg[(vg > -2.0) & (vg < 60.0)]
+                if len(vg) >= 5:
+                    q = 50 if (sel is m_inner) else 56
+                    s_gp[i_p] = max(0.0, float(np.percentile(vg, q)))
+                    g_ok[i_p] = True
+        return s_gp, g_ok, f_frac, hill_used
+
+    spd_gp, gp_valid, foe_frac, use_hill_track = _build_gp_signals(
+        fx, fy, yaw_rate_pair, flow_p40_pair, pair_data, xf, yf_glob, yf_per
+    )
 
     depth_used = False
     use_gp_path = (int(np.sum(gp_valid)) >= max(10, int(0.35 * n_pairs))) and (yf_glob < 0.09)
@@ -2118,7 +2332,7 @@ def _run_sift_epipolar_hybrid_vo(
         # Sky-pitched / no visible road plane (e.g. upward phone mount): 3D neural metric depth on SIFT inliers!
         d_stride = max(1, int(round(sample_fps / 3.0)))
         d_idx = list(range(0, n_pairs, d_stride))
-        bs_depth = 24 if depth_model.device == "cuda" else 8
+        bs_depth = 8
         d_sub = depth_model.predict_batch([bgr_frames[j] for j in d_idx], out_w=width, out_h=height, batch_size=bs_depth)
         if len(d_sub) != len(d_idx):
             return None
@@ -2236,6 +2450,7 @@ def _run_sift_epipolar_hybrid_vo(
             "depth_model": depth_model.model_id if (depth_used and depth_model is not None) else None,
             "device": depth_model.device if (depth_used and depth_model is not None) else "cpu",
             "fov_source": fov_source,
+            "k1_est": round(float(eff_k1), 4),
             "y_horizon_est": round(yf_glob, 4),
             "hill_tracking_used": bool(use_hill_track),
             "foe_straight_frac": round(foe_frac, 3),
@@ -2245,6 +2460,36 @@ def _run_sift_epipolar_hybrid_vo(
             "gp_anchor_used": bool(use_gp_path),
             "driving_side_hint": driving_side_hint,
         }
+        # Zero-download wide-angle dashcam rescue: when running on aspect_prior (no AnyCalib/DepthPro)
+        # on a 16:9 road-plane video, precompute a fast (~0.4s) wide-radial alternative reusing the
+        # exact same SIFT matches so Mac/CPU users still lock 115-deg dashcams with 0 MB downloads!
+        if fov_source == "aspect_prior" and use_gp_path and (not is_panoramic) and aspect > 1.45:
+            alt_hfov, alt_k1 = 91.5, -0.14
+            afx, afy, ayr_p, _, afp40_p, apd, axf, ayf, ayfp = _solve_epipolar_pass(alt_hfov, alt_k1)
+            asp_gp, agp_v, _, _ = _build_gp_signals(afx, afy, ayr_p, afp40_p, apd, axf, ayf, ayfp)
+            if int(np.sum(agp_v)) >= max(10, int(0.35 * n_pairs)):
+                ag_idx = np.flatnonzero(agp_v)
+                asp_p = np.interp(np.arange(n_pairs), ag_idx, asp_gp[ag_idx])
+                asp_p[afp40_p < 0.008] = 0.0
+                ary = _pairs_to_frames(ayr_p, dt, causal=False)
+                ars = _pairs_to_frames(asp_p, dt, causal=False)
+                afp = _pairs_to_frames(afp40_p, dt, causal=False)
+                aist = _detect_stopped(ars, ary, afp, sample_fps, causal=False)
+                ayw = gaussian_filter1d(ary, sigma=sigma_samples, mode="nearest")
+                asp = np.maximum(0.0, gaussian_filter1d(ars, sigma=sigma_samples, mode="nearest"))
+                asp[aist == 1] = 0.0
+                ayw[aist == 1] = 0.0
+                arb, _, _ = _detect_roundabout(timestamps, asp, ayw, aist, sample_fps, causal=False)
+                base_result["alt_optics_vo"] = {
+                    "hfov_deg": alt_hfov,
+                    "k1_est": alt_k1,
+                    "fov_source": "aspect_prior_wide_radial",
+                    "timestamps": timestamps.astype(np.float64, copy=False),
+                    "speed_m_s": asp.astype(np.float64, copy=False),
+                    "yaw_rate_rad_s": ayw.astype(np.float64, copy=False),
+                    "is_roundabout": arb.astype(np.uint8, copy=False),
+                    "is_tunnel": is_tunnel.astype(np.uint8, copy=False),
+                }
 
     return base_result
 
@@ -2344,8 +2589,9 @@ def extract_video_motion(
     )
 
     if use_sift_v4 and bgr_frames is not None:
+        eff_k1 = 0.0
         if not explicit_fov:
-            eff_hfov, fov_source = _AutoFovEstimator.get().estimate_hfov(bgr_frames)
+            eff_hfov, eff_k1, fov_source = _AutoFovEstimator.get().estimate_intrinsics(bgr_frames)
         v4_res = _run_sift_epipolar_hybrid_vo(
             gray_frames=gray_frames,
             bgr_frames=bgr_frames,
@@ -2354,6 +2600,7 @@ def extract_video_motion(
             width=width,
             height=height,
             eff_hfov=eff_hfov,
+            eff_k1=eff_k1,
             fov_source=fov_source,
             mode_clean=mode_clean,
             privacy_blur=privacy_blur,

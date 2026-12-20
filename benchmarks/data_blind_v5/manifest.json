@@ -1,0 +1,447 @@
+{
+  "schema_version": "1.0",
+  "suite": "Zero-Peek Blind v5",
+  "clips": [
+    {
+      "drive_id": "2011_09_26_drive_0064",
+      "video_file": "2011_09_26_drive_0064.mp4",
+      "gt_file": "2011_09_26_drive_0064_gt.json",
+      "has_gt": true,
+      "gt_sensors": [
+        "oxts_gps_imu_10hz"
+      ],
+      "source": "KITTI Raw",
+      "license": "CC BY-NC-SA 3.0",
+      "region": "Karlsruhe, Germany",
+      "country": "germany",
+      "continent": "Europe",
+      "driving_side": "RHT",
+      "description": "Zero-peek Blind v5 KITTI drive 0064",
+      "hfov_deg": 81.435,
+      "hfov_deg_approx": null,
+      "resolution": [
+        640,
+        194
+      ],
+      "fps": 9.669,
+      "nb_frames": 570,
+      "duration_sec": 58.85,
+      "total_dist_m": 436.5,
+      "turn_count": 2,
+      "total_abs_yaw_deg": 221.1,
+      "net_yaw_deg": -22.1,
+      "bbox": [
+        48.942723,
+        8.414353,
+        48.945536,
+        8.417921
+      ],
+      "start_latlon": [
+        48.9427234,
+        8.4143727
+      ],
+      "end_latlon": [
+        48.9455364,
+        8.4177283
+      ],
+      "gt_verified": true,
+      "gt_verification": {
+        "corr_dyaw_dt_vs_wz": 0.99897,
+        "mae_dyaw_dt_vs_wz_rad_s": 0.00404,
+        "verified": true,
+        "turn_count": 2,
+        "total_abs_yaw_deg": 221.1,
+        "net_yaw_deg": -22.1,
+        "turns_deg": [
+          -76.1,
+          64.9
+        ]
+      },
+      "video_size_bytes": 9536647,
+      "gt_size_bytes": 53953,
+      "total_size_mb": 9.15
+    },
+    {
+      "drive_id": "2011_10_03_drive_0027",
+      "video_file": "2011_10_03_drive_0027.mp4",
+      "gt_file": "2011_10_03_drive_0027_gt.json",
+      "has_gt": true,
+      "gt_sensors": [
+        "oxts_gps_imu_10hz"
+      ],
+      "source": "KITTI Raw",
+      "license": "CC BY-NC-SA 3.0",
+      "region": "Karlsruhe, Germany",
+      "country": "germany",
+      "continent": "Europe",
+      "driving_side": "RHT",
+      "description": "Zero-peek Blind v5 KITTI Odometry-00 first 180s",
+      "hfov_deg": 81.6,
+      "hfov_deg_approx": null,
+      "resolution": [
+        640,
+        194
+      ],
+      "fps": 9.646,
+      "nb_frames": 1738,
+      "duration_sec": 180.07,
+      "total_dist_m": 1288.3,
+      "turn_count": 12,
+      "total_abs_yaw_deg": 1149.4,
+      "net_yaw_deg": 233.3,
+      "bbox": [
+        48.982319,
+        8.389807,
+        48.986208,
+        8.392852
+      ],
+      "start_latlon": [
+        48.9825452,
+        8.3903661
+      ],
+      "end_latlon": [
+        48.9823185,
+        8.3921809
+      ],
+      "gt_verified": true,
+      "gt_verification": {
+        "corr_dyaw_dt_vs_wz": 0.99856,
+        "mae_dyaw_dt_vs_wz_rad_s": 0.00718,
+        "verified": true,
+        "turn_count": 12,
+        "total_abs_yaw_deg": 1149.4,
+        "net_yaw_deg": 233.3,
+        "turns_deg": [
+          -88.7,
+          81.7,
+          88.7,
+          -82.9,
+          91.3,
+          87.6,
+          86.5,
+          76.1,
+          -71.9,
+          -88.9,
+          84.2,
+          -34.2
+        ]
+      },
+      "video_size_bytes": 25795341,
+      "gt_size_bytes": 163851,
+      "total_size_mb": 24.76
+    },
+    {
+      "drive_id": "2011_09_30_drive_0028",
+      "video_file": "2011_09_30_drive_0028.mp4",
+      "gt_file": "2011_09_30_drive_0028_gt.json",
+      "has_gt": true,
+      "gt_sensors": [
+        "oxts_gps_imu_10hz"
+      ],
+      "source": "KITTI Raw",
+      "license": "CC BY-NC-SA 3.0",
+      "region": "Karlsruhe, Germany",
+      "country": "germany",
+      "continent": "Europe",
+      "driving_side": "RHT",
+      "description": "Zero-peek Blind v5 KITTI Odometry-08 first 180s",
+      "hfov_deg": 81.846,
+      "hfov_deg_approx": null,
+      "resolution": [
+        640,
+        194
+      ],
+      "fps": 9.627,
+      "nb_frames": 1734,
+      "duration_sec": 180.02,
+      "total_dist_m": 1488.3,
+      "turn_count": 9,
+      "total_abs_yaw_deg": 848.5,
+      "net_yaw_deg": -59.5,
+      "bbox": [
+        48.981655,
+        8.39375,
+        48.987778,
+        8.39838
+      ],
+      "start_latlon": [
+        48.9851176,
+        8.3939988
+      ],
+      "end_latlon": [
+        48.9867307,
+        8.3983804
+      ],
+      "gt_verified": true,
+      "gt_verification": {
+        "corr_dyaw_dt_vs_wz": 0.99859,
+        "mae_dyaw_dt_vs_wz_rad_s": 0.00544,
+        "verified": true,
+        "turn_count": 9,
+        "total_abs_yaw_deg": 848.5,
+        "net_yaw_deg": -59.5,
+        "turns_deg": [
+          -92.0,
+          59.0,
+          39.2,
+          86.9,
+          43.2,
+          -90.2,
+          92.7,
+          -85.4,
+          -87.1
+        ]
+      },
+      "video_size_bytes": 32910450,
+      "gt_size_bytes": 164221,
+      "total_size_mb": 31.54
+    },
+    {
+      "drive_id": "comma2k19_v5_2018_05_01_s34_35",
+      "video_file": "comma2k19_v5_2018_05_01_s34_35.mp4",
+      "gt_file": "comma2k19_v5_2018_05_01_s34_35_gt.json",
+      "has_gt": true,
+      "gt_sensors": [
+        "gps_imu_20hz"
+      ],
+      "source": "comma2k19",
+      "license": "MIT",
+      "region": "San Francisco Bay Area, CA, USA",
+      "country": "usa",
+      "continent": "North America",
+      "driving_side": "RHT",
+      "description": "Zero-peek Blind v5 comma2k19 Chunk 3 unseen car",
+      "hfov_deg": 65.203,
+      "hfov_deg_approx": null,
+      "resolution": [
+        640,
+        480
+      ],
+      "fps": 20.0,
+      "nb_frames": 2140,
+      "duration_sec": 106.95,
+      "total_dist_m": 1611.6,
+      "turn_count": 3,
+      "total_abs_yaw_deg": 267.7,
+      "net_yaw_deg": -44.3,
+      "bbox": [
+        37.702033,
+        -122.472074,
+        37.716359,
+        -122.470991
+      ],
+      "start_latlon": [
+        37.702033,
+        -122.4714295
+      ],
+      "end_latlon": [
+        37.7163585,
+        -122.4720267
+      ],
+      "gt_verified": true,
+      "gt_verification": {
+        "corr_dyaw_dt_vs_wz": 0.9998,
+        "mae_dyaw_dt_vs_wz_rad_s": 0.01353,
+        "median_yaw_vs_vel_deg": 0.453,
+        "mean_speed_vnve_vs_vf_m_s": 0.0101,
+        "verified": true,
+        "turn_count": 3,
+        "total_abs_yaw_deg": 267.7,
+        "net_yaw_deg": -44.3,
+        "turns_deg": [
+          -65.5,
+          64.6,
+          -71.7
+        ]
+      },
+      "video_size_bytes": 10055137,
+      "gt_size_bytes": 187454,
+      "total_size_mb": 9.77
+    },
+    {
+      "drive_id": "uk_cheshire_131402_009",
+      "video_file": "uk_cheshire_131402_009.mp4",
+      "gt_file": "uk_cheshire_131402_009_gt.json",
+      "has_gt": true,
+      "gt_sensors": [
+        "gps_10hz_nmea"
+      ],
+      "source": "UK-Road-DashCam (aap9002/UK-Road-DashCam)",
+      "license": "MIT",
+      "region": "Cheshire, United Kingdom",
+      "country": "united_kingdom",
+      "continent": "Europe",
+      "driving_side": "LHT",
+      "description": "Zero-peek Blind v5 UK LHT wide dashcam uk_cheshire_131402_009",
+      "hfov_deg": null,
+      "hfov_deg_approx": 115.0,
+      "resolution": [
+        640,
+        360
+      ],
+      "fps": 29.97,
+      "nb_frames": 5400,
+      "duration_sec": 180.18,
+      "total_dist_m": 3523.0,
+      "turn_count": 2,
+      "total_abs_yaw_deg": 296.2,
+      "net_yaw_deg": 2.0,
+      "bbox": [
+        53.208813,
+        -2.466721,
+        53.238258,
+        -2.453644
+      ],
+      "start_latlon": [
+        53.2088128,
+        -2.4593077
+      ],
+      "end_latlon": [
+        53.238258,
+        -2.4667205
+      ],
+      "gt_verified": true,
+      "gt_verification": {
+        "corr_dyaw_dt_vs_wz": 0.30834,
+        "median_yaw_vs_gps_disp_deg": 0.331,
+        "mean_speed_rmc_vs_gps_disp_m_s": 0.1589,
+        "n_gps_samples": 1801,
+        "gps_time_span_sec": 180.0,
+        "verified": true,
+        "turn_count": 2,
+        "total_abs_yaw_deg": 296.2,
+        "net_yaw_deg": 2.0,
+        "turns_deg": [
+          -46.6,
+          52.2
+        ]
+      },
+      "video_size_bytes": 54991813,
+      "gt_size_bytes": 117655,
+      "total_size_mb": 52.56
+    },
+    {
+      "drive_id": "uk_cheshire_131702_010",
+      "video_file": "uk_cheshire_131702_010.mp4",
+      "gt_file": "uk_cheshire_131702_010_gt.json",
+      "has_gt": true,
+      "gt_sensors": [
+        "gps_10hz_nmea"
+      ],
+      "source": "UK-Road-DashCam (aap9002/UK-Road-DashCam)",
+      "license": "MIT",
+      "region": "Cheshire, United Kingdom",
+      "country": "united_kingdom",
+      "continent": "Europe",
+      "driving_side": "LHT",
+      "description": "Zero-peek Blind v5 UK LHT wide dashcam uk_cheshire_131702_010",
+      "hfov_deg": null,
+      "hfov_deg_approx": 115.0,
+      "resolution": [
+        640,
+        360
+      ],
+      "fps": 29.97,
+      "nb_frames": 5400,
+      "duration_sec": 180.18,
+      "total_dist_m": 2865.8,
+      "turn_count": 4,
+      "total_abs_yaw_deg": 613.2,
+      "net_yaw_deg": -41.1,
+      "bbox": [
+        53.238295,
+        -2.473688,
+        53.259803,
+        -2.460842
+      ],
+      "start_latlon": [
+        53.2382952,
+        -2.4667415
+      ],
+      "end_latlon": [
+        53.2598028,
+        -2.4608422
+      ],
+      "gt_verified": true,
+      "gt_verification": {
+        "corr_dyaw_dt_vs_wz": 0.4228,
+        "median_yaw_vs_gps_disp_deg": 0.436,
+        "mean_speed_rmc_vs_gps_disp_m_s": 0.1282,
+        "n_gps_samples": 1801,
+        "gps_time_span_sec": 180.0,
+        "verified": true,
+        "turn_count": 4,
+        "total_abs_yaw_deg": 613.2,
+        "net_yaw_deg": -41.1,
+        "turns_deg": [
+          38.1,
+          -80.1,
+          31.3,
+          -154.8
+        ]
+      },
+      "video_size_bytes": 47861323,
+      "gt_size_bytes": 116847,
+      "total_size_mb": 45.76
+    },
+    {
+      "drive_id": "uk_cheshire_132302_012",
+      "video_file": "uk_cheshire_132302_012.mp4",
+      "gt_file": "uk_cheshire_132302_012_gt.json",
+      "has_gt": true,
+      "gt_sensors": [
+        "gps_10hz_nmea"
+      ],
+      "source": "UK-Road-DashCam (aap9002/UK-Road-DashCam)",
+      "license": "MIT",
+      "region": "Cheshire, United Kingdom",
+      "country": "united_kingdom",
+      "continent": "Europe",
+      "driving_side": "LHT",
+      "description": "Zero-peek Blind v5 UK LHT wide dashcam uk_cheshire_132302_012",
+      "hfov_deg": null,
+      "hfov_deg_approx": 115.0,
+      "resolution": [
+        640,
+        360
+      ],
+      "fps": 29.97,
+      "nb_frames": 5400,
+      "duration_sec": 180.18,
+      "total_dist_m": 3157.5,
+      "turn_count": 0,
+      "total_abs_yaw_deg": 250.5,
+      "net_yaw_deg": 32.8,
+      "bbox": [
+        53.281823,
+        -2.43534,
+        53.307786,
+        -2.418423
+      ],
+      "start_latlon": [
+        53.2818228,
+        -2.4353403
+      ],
+      "end_latlon": [
+        53.3077863,
+        -2.4184233
+      ],
+      "gt_verified": true,
+      "gt_verification": {
+        "corr_dyaw_dt_vs_wz": 0.18693,
+        "median_yaw_vs_gps_disp_deg": 0.373,
+        "mean_speed_rmc_vs_gps_disp_m_s": 0.113,
+        "n_gps_samples": 1801,
+        "gps_time_span_sec": 180.0,
+        "verified": true,
+        "turn_count": 0,
+        "total_abs_yaw_deg": 250.5,
+        "net_yaw_deg": 32.8,
+        "turns_deg": []
+      },
+      "video_size_bytes": 61095446,
+      "gt_size_bytes": 118088,
+      "total_size_mb": 58.38
+    }
+  ]
+}

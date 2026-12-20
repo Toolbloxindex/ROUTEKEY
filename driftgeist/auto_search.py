@@ -212,21 +212,38 @@ def run_auto_discovery_sync(
             "vo_progress",
             {
                 "stage": "extracting_vo",
-                "message": "Extracting motion telemetry with Hybrid Epipolar VO (v4)...",
+                "message": "Extracting motion telemetry with Hybrid Epipolar VO (v5)...",
             },
         )
         t_vo0 = time.perf_counter()
-        vo = extract_vo_fn(
-            video_path=str(video_path),
-            fov_preset=fov_preset,
-            target_fps=8.0,
-            max_duration_sec=float(max(10.0, min(300.0, max_duration_sec))),
-            output_preview_path=str(preview_path),
-            inference_mode=inference_mode,
-            speed_estimator=speed_estimator,
-            return_extended=True,
-        )
-        vo_ms = round((time.perf_counter() - t_vo0) * 1000.0, 1)
+        max_dur_clamped = float(max(10.0, min(300.0, max_duration_sec)))
+        visual_context: dict[str, Any] | None = None
+
+        def _extract_vis_bg() -> dict[str, Any] | None:
+            if str(inference_mode).strip().lower() == "live":
+                return None
+            try:
+                from driftgeist.visual_rerank import extract_visual_context
+
+                return extract_visual_context(video_path, max_duration_sec=max_dur_clamped)
+            except Exception as exc:
+                logger.debug("Auto-search visual rerank extraction skipped: %s", exc)
+                return None
+
+        with ThreadPoolExecutor(max_workers=1) as vis_pool:
+            vis_fut = vis_pool.submit(_extract_vis_bg)
+            vo = extract_vo_fn(
+                video_path=str(video_path),
+                fov_preset=fov_preset,
+                target_fps=8.0,
+                max_duration_sec=max_dur_clamped,
+                output_preview_path=str(preview_path),
+                inference_mode=inference_mode,
+                speed_estimator=speed_estimator,
+                return_extended=True,
+            )
+            vo_ms = round((time.perf_counter() - t_vo0) * 1000.0, 1)
+            visual_context = vis_fut.result()
 
         if preview_path.exists() and preview_path.stat().st_size > 256:
             served_path = ensure_h264_fn(preview_path)
@@ -278,17 +295,6 @@ def run_auto_discovery_sync(
             region_hint=region_hint or None,
             shards_dir=shards_dir,
         )
-        visual_context: dict[str, Any] | None = None
-        if str(inference_mode).strip().lower() != "live":
-            try:
-                from driftgeist.visual_rerank import extract_visual_context
-
-                visual_context = extract_visual_context(
-                    video_path,
-                    max_duration_sec=float(max(10.0, min(300.0, max_duration_sec))),
-                )
-            except Exception as exc:
-                logger.debug("Auto-search visual rerank extraction skipped: %s", exc)
     finally:
         if delete_raw_after and video_path.exists():
             video_path.unlink(missing_ok=True)
@@ -462,6 +468,24 @@ def run_auto_discovery_sync(
                 seed=42,
                 visual_context=visual_context,
             )
+            alt_vo = vo.get("alt_optics_vo")
+            if alt_vo and str(inference_mode).strip().lower() != "live" and not is_verified_auto_lock(match_res):
+                alt_res = match_graph_fn(
+                    graph=graph,
+                    timestamps=alt_vo["timestamps"],
+                    speed_m_s=alt_vo["speed_m_s"],
+                    yaw_rate_rad_s=alt_vo["yaw_rate_rad_s"],
+                    is_roundabout=alt_vo.get("is_roundabout"),
+                    is_tunnel=alt_vo.get("is_tunnel"),
+                    use_road_width_prior=False,
+                    inference_mode=inference_mode,
+                    driving_side_hint=r_ds,
+                    top_k=5,
+                    seed=42,
+                    visual_context=visual_context,
+                )
+                if _rank_match_quality(alt_res) > _rank_match_quality(match_res):
+                    match_res = alt_res
             regions_searched += 1
             reg_ms = round((time.perf_counter() - t_reg0) * 1000.0, 1)
 

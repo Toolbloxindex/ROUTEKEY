@@ -1,8 +1,11 @@
 [project]
 name = "driftgeist"
-version = "4.0.0"
+version = "5.0.0"
 description = "Global GPS-free video & trajectory geolocation via OpenStreetMap turn geometry"
 requires-python = ">=3.11"
+
+[project.optional-dependencies]
+calibration = ["anycalib @ git+https://github.com/javrtg/AnyCalib.git"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

@@ -611,9 +611,10 @@ def _score_pre_anchor_numba(
 
                     best_pe = -1
                     best_cost = 1e9
+                    allow_u_pre = abs(obs_bend_target - h_unw_back) > 2.25
                     for ii in range(i0, i1):
                         pe = int(node_in_edges[ii])
-                        if pe == cur_e or pe == rev_e:
+                        if pe == cur_e or (pe == rev_e and not allow_u_pre):
                             continue
                         if _is_forbidden_numba(pe, cur_e, forbidden_packed):
                             continue
@@ -762,14 +763,14 @@ def _beam_expand_one_step_numba(
     d_hi = k if causal else (k + 2 if k + 2 < n_steps else n_steps - 1)
 
     if causal:
-        k_prev_u = k - 3 if k >= 3 else 0
+        k_prev_u = k - 5 if k >= 5 else 0
         obs_uturn_win = float(obs_rel[k]) - float(obs_rel[k_prev_u])
-        allow_uturn = abs(obs_uturn_win) > 2.35
+        allow_uturn = abs(obs_uturn_win) > 2.25
     else:
-        k_ahead = k + 3 if (k + 3 < n_steps) else (n_steps - 1)
-        k_prev_a = k - 1 if k >= 1 else 0
+        k_ahead = k + 5 if (k + 5 < n_steps) else (n_steps - 1)
+        k_prev_a = k - 2 if k >= 2 else 0
         obs_ahead = float(obs_rel[k_ahead]) - float(obs_rel[k_prev_a])
-        allow_uturn = abs(obs_ahead) > 2.35
+        allow_uturn = abs(obs_ahead) > 2.25
 
     sigma_glob = 0.28
     sigma_win = 0.34
@@ -1429,17 +1430,17 @@ def _refine_endpoints(
     offset and scale can move here, never the order or individual turn times.
     """
     last_len = float(graph.edge_length[edges[-1]])
-    lo, hi = max(0.0, start - 18.0), min(last_len, end + 18.0)
+    lo, hi = max(0.0, start - 28.0), min(last_len, end + 28.0)
     xy, _ = _route_enu_xy(graph, edges, lo, hi)
     bends, length = _local_bends(xy, 6.5)
     if length < 100.0:
         return start, end
     u = (np.arange(len(bends)) + 0.5) / len(bends)
     best_start, best_end = start, end
-    for step in (5.0, 1.25):
-        offsets = np.arange(-3, 4) * step
-        starts = np.clip(best_start + offsets, lo, min(start + 18.0, graph.edge_length[edges[0]]))
-        ends = np.clip(best_end + offsets, max(0.0, end - 18.0), hi)
+    for step in (7.0, 2.0, 0.75):
+        offsets = np.arange(-4, 5) * step
+        starts = np.clip(best_start + offsets, lo, min(start + 28.0, graph.edge_length[edges[0]]))
+        ends = np.clip(best_end + offsets, max(0.0, end - 28.0), hi)
         left = (starts[:, None, None] - lo) * (1.0 - u)
         right = (ends[None, :, None] - hi) * u
         predicted = np.interp(u + (left + right) / length, u, bends)
@@ -1448,7 +1449,7 @@ def _refine_endpoints(
         i, j = np.unravel_index(loss.argmin(), loss.shape)
         best_start, best_end = float(starts[i]), float(ends[j])
     # Resolve residual lag on the last leg without independently sliding bends.
-    estimates = np.clip(best_end + np.arange(-3, 4) * 3.0, max(0.0, end - 18.0), hi)
+    estimates = np.clip(best_end + np.arange(-3, 4) * 3.0, max(0.0, end - 28.0), hi)
     left = (best_start - lo) * (1.0 - u)
     predicted = np.interp(u + (left + (estimates[:, None] - hi) * u) / length, u, bends)
     errors = [_aligned_bend_rms_deg(observed, row) for row in predicted]
@@ -1537,8 +1538,9 @@ def _stage3_continuous_map_score(
 
     c_radius = max(math.sqrt(c_var / float(n_pts)), 25.0)
     rel_shape_err = rms_m / c_radius
-    # A monocular speed estimate has a broad global scale prior.
-    scale_prior_ll = -1.6 * (math.log(max(opt_scale, 0.3)) / 0.60) ** 2
+    # Calibrated monocular speed-scale prior: tolerates genuine ~0.70..1.45x camera height
+    # variation while preventing 0.60x shrunken wrong-exit lookalikes from beating true 1.0x routes.
+    scale_prior_ll = -3.6 * (math.log(max(opt_scale, 0.3)) / 0.38) ** 2
     shape_ll = -12.5 * math.log(1.0 + (rel_shape_err / 0.055) ** 2) + scale_prior_ll
 
     hc_c = hc
@@ -1949,7 +1951,7 @@ def _run_single_anchor_beam(
             break
 
         kept = _dedup_and_prune_beams_numba(
-            out_cnt, o_edge, o_pos, o_scale, o_score, beam_width, 100.0 if proposals is not None else 12.5
+            out_cnt, o_edge, o_pos, o_scale, o_score, beam_width, 28.0 if proposals is not None else 12.5
         )
         n_cur = len(kept)
         if n_cur == 0:
@@ -2061,8 +2063,8 @@ def _null_probability(fit: dict[str, Any], num_edges: int) -> float:
     sparse = max(0.0, 3.0 - evidence)
     rich = min(4.0, max(0.0, evidence - 3.0))
     # Global RMS and heading drift are correlated over long drives. Discount
-    # their combined penalty only with independent local bend agreement.
-    local_support = np.clip((4.5 - fit["bend_rms_deg"]) / 0.5, 0.0, 1.0)
+    # their combined penalty only when local bend agreement is genuinely tight (< 3.5 deg).
+    local_support = np.clip((3.5 - fit["bend_rms_deg"]) / 0.7, 0.0, 1.0)
     log_odds = (
         -6.0 + 0.50 * search_size
         + min(6.0, 5.0 * sparse) * min(1.0, search_size / 2.0)
@@ -2087,9 +2089,9 @@ def _can_pinpoint(
         and not fit.get("extrapolated", False)
         and 0.85 < fit.get("opt_gamma", 1.0) < 1.18
         and fit["heading_mae"] <= math.radians(12.0)
-        and fit["rel_shape_err"] <= 0.095
-        and fit["bend_rms_deg"] <= 4.25
-        and fit["stage3_score"] >= -30.0
+        and fit["rel_shape_err"] <= 0.085
+        and fit["bend_rms_deg"] <= 3.75
+        and fit["stage3_score"] >= -25.0
         and fit["coverage_ratio"] >= 0.95
         and p_null < 0.12
         and n_eff <= 1.30
@@ -2201,6 +2203,14 @@ def match_trajectory_to_osm(
     if not anchors:
         anchors = [None]  # type: ignore[list-item]
 
+    if visual_context and not is_causal:
+        from driftgeist.visual_rerank import find_ocr_seed_edges
+
+        ocr_edges = find_ocr_seed_edges(graph, visual_context)
+    else:
+        ocr_edges = np.empty(0, dtype=np.int32)
+    ocr_edge_set = set(ocr_edges.tolist()) if len(ocr_edges) > 0 else set()
+
     # Run beam search per anchor (primary anchor gets full beam_width + snapshots; secondary anchors get half)
     anchor_runs: list[dict[str, Any]] = []
     for a_idx, anc in enumerate(anchors):
@@ -2268,13 +2278,21 @@ def match_trajectory_to_osm(
         end_counts: dict[int, int] = {}
         max_ref = 260 if len(anchor_runs) == 1 else 150
         if region_num_edges is not None or junction_proposals:
-            max_ref = 135 if junction_proposals else 60
-        # Reserve a finalist per screened junction before allowing near-duplicate
-        # beam states at a single location to consume the verification budget.
+            max_ref = (180 if (region_num_edges or graph.num_edges) >= 1_000_000 else 135) if junction_proposals else 60
+        # Reserve a finalist per screened junction (and OCR-matched street beams!) before allowing
+        # near-duplicate beam states at a single location to consume the verification budget.
         order = np.arange(n_cur)
         if junction_proposals is not None:
             _, first = np.unique(b_anc_in, return_index=True)
             order = np.concatenate((np.sort(first), np.setdiff1d(order, first)))
+        if ocr_edge_set:
+            ocr_hits = np.array(
+                [idx for idx in order if (int(b_edge[idx]) in ocr_edge_set or int(b_anc_in[idx]) in ocr_edge_set)],
+                dtype=order.dtype,
+            )
+            if len(ocr_hits) > 0:
+                rest = np.array([idx for idx in order if idx not in set(ocr_hits.tolist())], dtype=order.dtype)
+                order = np.concatenate((ocr_hits[:48], rest))
         for idx in order:
             pair_key = (int(b_anc_in[idx]), int(b_edge[idx]))
             end_key = int(b_edge[idx])
@@ -2298,8 +2316,11 @@ def match_trajectory_to_osm(
                 run["arena_added_cnt"],
             )
             sc_i = float(run["init_scale"][root_idx])
+            sc_end = float(b_scale[i])
             anc_in_e = int(b_anc_in[i])
             anc_p = float(b_anc_pos[i])
+            back_bw = max(72, min(220, int(k_anc * 1.1)))
+            theta_back = float(step_cum_theta[k_anc]) if anc_p > 0 else theta_pre
 
             prefix_edges, start_pos_m, back_score, back_cov = _trace_backward_beam_leg(
                 graph=graph,
@@ -2310,12 +2331,34 @@ def match_trajectory_to_osm(
                 step_ds=run["step_ds"],
                 step_cum_theta=step_cum_theta,
                 step_rb=step_rb,
-                theta_pre_anchor=(float(step_cum_theta[k_anc]) if anc_p > 0 else theta_pre),
+                theta_pre_anchor=theta_back,
                 k_anchor=k_anc,
                 scale=sc_i,
                 edge_width_scale=edge_width_scale,
-                vary_scale=junction_proposals is None,
+                back_beam_width=back_bw,
+                vary_scale=True,
             )
+            # If forward beam adapted its speed scale away from init_scale, also trace the
+            # backward leg from adapted scale so anchor phase kinks never penalize the true route!
+            if k_anc >= 8 and abs(sc_end - sc_i) > 0.035:
+                pe_alt, sp_alt, bs_alt, bc_alt = _trace_backward_beam_leg(
+                    graph=graph,
+                    node_in_offsets=node_in_offsets,
+                    node_in_edges=node_in_edges,
+                    anchor_in_edge=anc_in_e,
+                    anchor_pos_m=anc_p,
+                    step_ds=run["step_ds"],
+                    step_cum_theta=step_cum_theta,
+                    step_rb=step_rb,
+                    theta_pre_anchor=theta_back,
+                    k_anchor=k_anc,
+                    scale=sc_end,
+                    edge_width_scale=edge_width_scale,
+                    back_beam_width=back_bw,
+                    vary_scale=True,
+                )
+                if bc_alt >= back_cov - 0.02 and bs_alt > back_score:
+                    prefix_edges, start_pos_m, back_score, back_cov = pe_alt, sp_alt, bs_alt, bc_alt
 
             covered_steps = fwd_cov * fwd_steps_cnt + back_cov * k_anc
             total_cov = (covered_steps + int(junction_proposals is not None)) / float(max(1, n_steps))

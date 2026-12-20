@@ -1448,7 +1448,12 @@ def build_road_graph_from_overpass_json(
         tags = w.get("tags") or {}
         osm_wid = int(w.get("id", -1))
         highway = str(tags.get("highway", ""))
-        road_name = str(tags.get("name") or tags.get("ref") or "")
+        name_tag = str(tags.get("name") or "").strip()
+        ref_tag = str(tags.get("ref") or "").strip()
+        if name_tag and ref_tag and ref_tag.lower() not in name_tag.lower():
+            road_name = f"{name_tag} ({ref_tag})"
+        else:
+            road_name = name_tag or ref_tag
         oneway_tag = str(tags.get("oneway", "")).lower()
         junction_tag = str(tags.get("junction", "")).lower()
 

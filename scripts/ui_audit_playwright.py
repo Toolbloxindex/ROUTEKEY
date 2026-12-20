@@ -92,6 +92,8 @@ def main() -> int:
             report["checks"]["no_apple_silicon_hardcode"] = "Apple Silicon" not in body_text
             report["checks"]["no_ghost_snake_slop"] = "GHOST SNAKE" not in body_text.upper()
             report["checks"]["has_driftgeist_brand"] = "DRIFTGEIST" in body_text
+            report["checks"]["has_v5_version"] = "v5.0.0" in body_text
+            report["checks"]["auto_discovery_default"] = "AUTO DISCOVERY" in body_text.upper()
             s1 = OUT_DIR / "01_initial_1440.png"
             page.screenshot(path=str(s1), full_page=False)
             report["screenshots"].append(str(s1))
@@ -113,7 +115,11 @@ def main() -> int:
             page.set_viewport_size({"width": 1440, "height": 900})
             page.wait_for_timeout(400)
 
-            # 3. Test Geographic Clues search ("Tokyo") before download
+            # 3. Switch to Manual Map tab and test Geographic Clues search ("Tokyo") before download
+            manual_btn = page.locator("#modeManualBtn").first
+            if manual_btn.count() > 0:
+                manual_btn.click()
+                page.wait_for_timeout(400)
             clue_inp = page.locator("#clueInput").first
             clue_inp.fill("Tokyo")
             clue_inp.press("Enter")
@@ -156,6 +162,9 @@ def main() -> int:
             report["checks"]["karlsruhe_shard_loaded"] = (r_load.status_code == 200)
             page.reload(wait_until="networkidle", timeout=30000)
             page.wait_for_timeout(1000)
+            if page.locator("#modeManualBtn").count() > 0:
+                page.locator("#modeManualBtn").first.click()
+                page.wait_for_timeout(400)
 
             kitti_clip = ROOT / "benchmarks" / "data" / "2011_09_30_drive_0027.mp4"
             if kitti_clip.exists():
@@ -211,7 +220,7 @@ def main() -> int:
                     page.screenshot(path=str(s4), full_page=False)
                     report["screenshots"].append(str(s4))
                 vid_body = page.locator("body").inner_text()
-                report["checks"]["real_video_completed"] = ("PRIVACY" in vid_body.upper()) and ("No run yet." not in vid_body)
+                report["checks"]["real_video_completed"] = ("FOV" in vid_body.upper()) and ("No run yet." not in vid_body)
 
             browser.close()
     finally:

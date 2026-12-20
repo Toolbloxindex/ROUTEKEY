@@ -1202,7 +1202,7 @@ def _extract_query_tunnels(step_ds: np.ndarray, step_tun: np.ndarray) -> list[fl
 # heading trace on both sides of one sharp junction before allocating a beam.
 # A worker owns its stack and a disjoint range of output rows.
 @njit(cache=True)
-def _walk_leg_nb(first, samples, step, shift, adjacency, geometry, reverse, stack, offset, wide):
+def _walk_leg_nb(first, samples, step, shift, adjacency, geometry, reverse, stack, offset, wide, allow_uturn):
     edges, offsets, nodes = adjacency
     rev, length, point_offsets, point_s, point_h, forbidden = geometry
     stack[0, 0] = first
@@ -1251,7 +1251,7 @@ def _walk_leg_nb(first, samples, step, shift, adjacency, geometry, reverse, stac
         node = nodes[e]
         for k in range(offsets[node], offsets[node + 1]):
             ne = edges[k]
-            if ne == e or ne == rev[e] or top >= len(stack):
+            if ne == e or (ne == rev[e] and not allow_uturn) or top >= len(stack):
                 continue
             src, dst = (ne, e) if reverse else (e, ne)
             if _is_forbidden_nb(src, dst, forbidden):
@@ -1266,7 +1266,7 @@ def _walk_leg_nb(first, samples, step, shift, adjacency, geometry, reverse, stac
 
 @njit(cache=True, nogil=True)
 def _screen_turns_nb(indices, edge_ids, points, turn, mid, front, back, ns, step, forward, backward,
-                     start_h, end_h, geometry, scores, best_out, best_scale, wide):
+                     start_h, end_h, geometry, scores, best_out, best_scale, wide, allow_uturn):
     out_edges, offsets, edge_v = forward
     rev, length, _, point_s, point_h, forbidden = geometry
     stack = np.empty((48, 4), np.float64)
@@ -1283,10 +1283,12 @@ def _screen_turns_nb(indices, edge_ids, points, turn, mid, front, back, ns, step
                 f0, b0 = point_s[p], length[e] - point_s[p]
             else:
                 ne = out_edges[oi]
-                if ne == e or ne == rev[e]:
+                if ne == e or (ne == rev[e] and not allow_uturn):
                     continue
                 a = _wrap_angle_nb(start_h[ne] - end_h[e])
-                if abs(a - turn) > (0.46 if wide else 0.34) or a * turn <= 0 or abs(a) < 0.24:
+                if ne == rev[e]:
+                    a = math.pi if turn > 0.0 else -math.pi
+                if abs(_wrap_angle_nb(a - turn)) > (0.46 if wide else 0.34) or (abs(turn) < 2.60 and a * turn <= 0) or abs(a) < 0.24:
                     continue
                 if _is_forbidden_nb(e, ne, forbidden):
                     continue
@@ -1294,10 +1296,10 @@ def _screen_turns_nb(indices, edge_ids, points, turn, mid, front, back, ns, step
                 f0 = b0 = 0.0
             for si in range(len(ns)):
                 nf, nb = ns[si]
-                f = _walk_leg_nb(ne, front[si, :nf], step, shift, forward, geometry, False, stack, f0, wide)
+                f = _walk_leg_nb(ne, front[si, :nf], step, shift, forward, geometry, False, stack, f0, wide, allow_uturn)
                 if not math.isfinite(f):
                     continue
-                b = _walk_leg_nb(e, back[si, :nb], step, shift, backward, geometry, True, stack, b0, wide)
+                b = _walk_leg_nb(e, back[si, :nb], step, shift, backward, geometry, True, stack, b0, wide, allow_uturn)
                 score = (f + b) / (nf + nb)
                 if score < scores[idx]:
                     scores[idx] = score
@@ -1308,24 +1310,28 @@ def _screen_turns_nb(indices, edge_ids, points, turn, mid, front, back, ns, step
 def _screen_junctions(graph: RoadGraph, motion: dict[str, Any], turn_masks: np.ndarray | None = None) -> dict[str, Any] | None:
     """Return full-graph anchor proposals surviving a bounded bidirectional heading walk."""
     xy = motion.get("ghost_xy")
-    if xy is None or len(motion.get("detected_turns", ())) < 2:
+    det_turns = motion.get("detected_turns", ())
+    if xy is None or len(det_turns) < 1:
         return None
     delta = np.diff(xy, axis=0)
     d = np.hypot(*delta.T)
     moving = d > 0.0
     arc = (np.cumsum(d) - d * 0.5)[moving]
-    if not len(arc) or arc[-1] < 160.0 or arc[-1] > 3000.0:
+    if not len(arc) or arc[-1] < 160.0 or arc[-1] > 5500.0:
+        return None
+    if len(det_turns) == 1 and arc[-1] < 350.0:
         return None
     h = np.unwrap(np.arctan2(delta[moving, 1], delta[moving, 0]))
     x = np.arange(0.0, arc[-1], 2.0)
     hg = np.interp(x, arc, h)
     dh = np.abs(np.diff(hg))
+    has_uturn = any(abs(float(t.get("angle_deg", 0.0))) >= 135.0 for t in det_turns)
     pivots = []
     for t in range(8, len(dh) - 9):
         if dh[t] < 0.035 or dh[t] < np.max(dh[t - 6:t + 7]):
             continue
         a = hg[t + 9] - hg[t - 8]
-        if 0.40 < abs(a) < 2.60:
+        if 0.40 < abs(a) < 3.25:
             # Concentrated bends are better junction anchors than gradual road curvature.
             concentration = abs(hg[t + 4] - hg[t - 3]) / abs(a)
             quality = concentration - 0.3 * abs(abs(a) - 1.65) - 0.35 * x[t] / x[-1]
@@ -1359,8 +1365,9 @@ def _screen_junctions(graph: RoadGraph, motion: dict[str, Any], turn_masks: np.n
             samples.append(np.stack([center, np.minimum(lo, hi), np.maximum(lo, hi)], axis=-1))
 
         rows = np.arange(len(candidates), dtype=np.int32)
+        allow_u = bool(has_uturn or abs(angle) > 2.30)
         args = (candidates, points, angle, mid, *samples, ns, step, forward, backward, graph.edge_start_heading,
-                graph.edge_end_heading, geometry, scores, best_out, best_scale, wide)
+                graph.edge_end_heading, geometry, scores, best_out, best_scale, wide, allow_u)
         if len(candidates) < 4000:
             _screen_turns_nb(rows, *args)
         else:
@@ -1379,7 +1386,7 @@ def _screen_junctions(graph: RoadGraph, motion: dict[str, Any], turn_masks: np.n
 
     def probe(pivot, wide):
         _, s, angle, mid = pivot
-        if turn_masks is None:
+        if turn_masks is None or abs(angle) > 2.30:
             edge_ids = np.arange(graph.num_edges, dtype=np.int32)
         else:
             center = int(math.floor(math.degrees(angle) / TP_ANGLE_STEP_DEG + 0.5)) + 12

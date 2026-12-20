@@ -23,6 +23,12 @@ benchmarks/data_blind_final/*.webm
 benchmarks/data_blind_final/*.mkv
 benchmarks/data_blind_final/*.bin
 benchmarks/data_blind_final/*.zip
+benchmarks/data_blind_v5/*.mp4
+benchmarks/data_blind_v5/*.mov
+benchmarks/data_blind_v5/*.webm
+benchmarks/data_blind_v5/*.mkv
+benchmarks/data_blind_v5/*.bin
+benchmarks/data_blind_v5/*.zip
 rust/driftgeist-compile/target/
 *.egg-info/
 dist/
