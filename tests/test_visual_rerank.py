@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import numpy as np
 
-from driftgeist.osm_graph import RoadGraph
-from driftgeist.server import _alt_optics_is_strictly_better, _should_try_alt_optics
-from driftgeist.video_vo import _AutoFovEstimator
-from driftgeist.visual_rerank import (
+from routekey.osm_graph import RoadGraph
+from routekey.server import _alt_optics_is_strictly_better, _should_try_alt_optics
+from routekey.video_vo import _AutoFovEstimator
+from routekey.visual_rerank import (
     _EMBEDDED_REF_RE,
     _compact_ref,
     _is_valid_scene_ocr_token,

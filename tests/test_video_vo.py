@@ -1,4 +1,4 @@
-"""Unit tests for DRIFTGEIST zero-CU monocular video motion extractor."""
+"""Unit tests for ROUTEKEY zero-CU monocular video motion extractor."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ _ROOT = str(Path(__file__).resolve().parents[1])
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-from driftgeist.video_vo import FOV_PRESETS, extract_video_motion
+from routekey.video_vo import FOV_PRESETS, extract_video_motion
 
 
 def _make_textured_panorama(pano_w: int = 2400, pano_h: int = 600, seed: int = 42) -> np.ndarray:

@@ -3,8 +3,10 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+benchmarks/ui_screenshots/
 .DS_Store
 cache/
+benchmarks/ui_screenshots/
 benchmarks/data/*.mp4
 benchmarks/data/*.mov
 benchmarks/data/*.webm
@@ -29,7 +31,7 @@ benchmarks/data_blind_v5/*.webm
 benchmarks/data_blind_v5/*.mkv
 benchmarks/data_blind_v5/*.bin
 benchmarks/data_blind_v5/*.zip
-rust/driftgeist-compile/target/
+rust/routekey-compile/target/
 *.egg-info/
 dist/
 build/

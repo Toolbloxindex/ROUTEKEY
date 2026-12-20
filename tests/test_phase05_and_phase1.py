@@ -1,4 +1,4 @@
-"""Phase 0.5 & Phase 1 release-gate invariant and physics regression tests for DRIFTGEIST."""
+"""Phase 0.5 & Phase 1 release-gate invariant and physics regression tests for ROUTEKEY."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from driftgeist.matcher import (
+from routekey.matcher import (
     _aligned_bend_rms_deg,
     _enumerate_turn_anchors_numba,
     _local_bends,
@@ -18,11 +18,11 @@ from driftgeist.matcher import (
     evaluate_route_match_error,
     match_trajectory_to_osm,
 )
-from driftgeist.osm_graph import (
+from routekey.osm_graph import (
     build_road_graph_from_overpass_json,
     enu_to_latlon,
 )
-from driftgeist.video_vo import (
+from routekey.video_vo import (
     extract_compound_maneuvers,
     extract_video_motion,
 )

@@ -3,8 +3,8 @@ requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "driftgeist"
-version = "5.0.0"
+name = "routekey"
+version = "1.0.0"
 description = "Global GPS-free driving video and trajectory geolocation from OpenStreetMap road geometry"
 readme = "README.md"
 license = "MIT"
@@ -68,18 +68,18 @@ dev = [
 ]
 
 [project.scripts]
-driftgeist = "driftgeist.cli:main"
+routekey = "routekey.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/Toolbloxindex/driftgeist"
-Repository = "https://github.com/Toolbloxindex/driftgeist"
-Issues = "https://github.com/Toolbloxindex/driftgeist/issues"
+Homepage = "https://github.com/Toolbloxindex/routekey"
+Repository = "https://github.com/Toolbloxindex/routekey"
+Issues = "https://github.com/Toolbloxindex/routekey/issues"
 
 [tool.setuptools.packages.find]
-include = ["driftgeist*"]
+include = ["routekey*"]
 
 [tool.setuptools.package-data]
-driftgeist = ["web/*", "data/*"]
+routekey = ["web/*", "data/*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

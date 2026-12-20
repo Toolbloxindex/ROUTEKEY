@@ -1,4 +1,4 @@
-"""Unit tests for DRIFTGEIST's 3-Channel Hybrid Global/Country Retrieval Engine."""
+"""Unit tests for ROUTEKEY's 3-Channel Hybrid Global/Country Retrieval Engine."""
 
 from __future__ import annotations
 
@@ -10,9 +10,9 @@ from typing import Any
 import numpy as np
 import pytest
 
-from driftgeist.matcher import _can_pinpoint, _null_probability, build_motion_steps, evaluate_route_match_error
-from driftgeist.osm_graph import RoadGraph, build_road_graph_from_overpass_json, enu_to_latlon
-from driftgeist.retrieval import (
+from routekey.matcher import _can_pinpoint, _null_probability, build_motion_steps, evaluate_route_match_error
+from routekey.osm_graph import RoadGraph, build_road_graph_from_overpass_json, enu_to_latlon
+from routekey.retrieval import (
     TP_TOTAL_KEYS,
     HybridRegionIndex,
     _pack_tp_key_nb,
@@ -742,7 +742,7 @@ def test_connected_turn_triples_require_legal_links_and_ignore_scale():
 
 
 def test_curved_pivot_without_a_junction():
-    from driftgeist.matcher import _curve_pivots
+    from routekey.matcher import _curve_pivots
 
     # Uneven OSM spacing, with the turn swept over 90 m.
     arc = np.array([0, 10, 25, 30, 45, 50, 55, 65, 75, 90, 100], np.float32)
@@ -774,7 +774,7 @@ def test_absolute_fit_cannot_be_overruled_by_a_single_winning_corridor():
 
 def test_blind_country_recall_and_cross_country_abstention(monkeypatch):
     """Run on local compiled shards only. No fetching or production cache writes."""
-    from driftgeist import server
+    from routekey import server
 
     root = Path(__file__).resolve().parents[1] / "cache" / "shards"
     regions = ("karlsruhe-regbez", "luxembourg")

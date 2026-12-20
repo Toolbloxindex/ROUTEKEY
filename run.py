@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Convenience launcher for DRIFTGEIST."""
+"""Convenience launcher for ROUTEKEY."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import sys
 if sys.platform == "darwin":
     os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
-from driftgeist.cli import main
+from routekey.cli import main
 
 if __name__ == "__main__":
     main()

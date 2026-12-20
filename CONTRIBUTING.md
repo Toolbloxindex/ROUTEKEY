@@ -1,12 +1,12 @@
-# Contributing to DRIFTGEIST
+# Contributing to ROUTEKEY
 
-Thank you for your interest in contributing to DRIFTGEIST.
+Thank you for your interest in contributing to ROUTEKEY.
 
 ## Development Setup
 
 ```bash
-git clone https://github.com/Toolbloxindex/driftgeist.git
-cd driftgeist
+git clone https://github.com/Toolbloxindex/routekey.git
+cd routekey
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[neural,dev]"
@@ -15,7 +15,7 @@ pip install -e ".[neural,dev]"
 Optional: build the native Rust OSM PBF compiler (for country and state shards):
 
 ```bash
-cd rust/driftgeist-compile
+cd rust/routekey-compile
 cargo build --release
 cd ../..
 ```
@@ -32,8 +32,8 @@ All unit tests run on pure CPU with zero network calls required:
 
 ```bash
 CUDA_VISIBLE_DEVICES="" pytest -v tests/
-python -m py_compile driftgeist/*.py run.py
-node --check driftgeist/web/app.js
+python -m py_compile routekey/*.py run.py
+node --check routekey/web/app.js
 ```
 
 ## Guidelines

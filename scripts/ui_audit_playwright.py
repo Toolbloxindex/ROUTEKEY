@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Headless Playwright Chromium visual & functional end-to-end audit for DRIFTGEIST v2 UI."""
+"""Headless Playwright Chromium visual & functional end-to-end audit for ROUTEKEY v2 UI."""
 
 from __future__ import annotations
 
@@ -40,9 +40,9 @@ def main() -> int:
 
     proc = subprocess.Popen(
         [
-            str(ROOT / ".venv" / "bin" / "python"),
+            sys.executable,
             "-m", "uvicorn",
-            "driftgeist.server:app",
+            "routekey.server:app",
             "--host", "127.0.0.1",
             "--port", str(PORT),
             "--log-level", "warning",
@@ -63,7 +63,7 @@ def main() -> int:
 
     try:
         if not _wait_server(30.0):
-            raise RuntimeError("DRIFTGEIST test server failed to start on port 8789.")
+            raise RuntimeError("ROUTEKEY test server failed to start on port 8789.")
 
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True)
@@ -91,8 +91,8 @@ def main() -> int:
             body_text = page.locator("body").inner_text()
             report["checks"]["no_apple_silicon_hardcode"] = "Apple Silicon" not in body_text
             report["checks"]["no_ghost_snake_slop"] = "GHOST SNAKE" not in body_text.upper()
-            report["checks"]["has_driftgeist_brand"] = "DRIFTGEIST" in body_text
-            report["checks"]["has_v5_version"] = "v5.0.0" in body_text
+            report["checks"]["has_routekey_brand"] = "ROUTEKEY" in body_text
+            report["checks"]["has_v1_version"] = "v1.0.0" in body_text
             report["checks"]["auto_discovery_default"] = "AUTO DISCOVERY" in body_text.upper()
             s1 = OUT_DIR / "01_initial_1440.png"
             page.screenshot(path=str(s1), full_page=False)

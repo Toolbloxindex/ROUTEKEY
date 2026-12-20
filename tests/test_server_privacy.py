@@ -1,4 +1,4 @@
-"""Fail-closed privacy and server API tests for DRIFTGEIST v2."""
+"""Fail-closed privacy and server API tests for ROUTEKEY v2."""
 
 from __future__ import annotations
 
@@ -9,8 +9,8 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from driftgeist import server
-from driftgeist.osm_graph import build_road_graph_from_overpass_json
+from routekey import server
+from routekey.osm_graph import build_road_graph_from_overpass_json
 from tests.test_osm_and_matcher import _make_synthetic_overpass_city
 from tests.test_video_vo import _render_pinhole_pan_video
 
@@ -129,7 +129,7 @@ def test_auto_locate_sse_streaming_endpoint(tmp_path: Path, monkeypatch) -> None
     (pt_dir / "manifest.json").write_text("{}", encoding="utf-8")
 
     import numpy as np
-    from driftgeist import auto_search
+    from routekey import auto_search
 
     monkeypatch.setattr(auto_search.RoadGraph, "load_shard", staticmethod(lambda _p: g))
     monkeypatch.setattr(

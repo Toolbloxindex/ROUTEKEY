@@ -1,6 +1,6 @@
-# DRIFTGEIST Architecture
+# ROUTEKEY Architecture
 
-DRIFTGEIST geolocates driving videos without GPS, EXIF coordinates, or HUD watermarks by extracting metric vehicle motion from pixels and matching the resulting trajectory shape against OpenStreetMap road networks.
+ROUTEKEY geolocates driving videos without GPS, EXIF coordinates, or HUD watermarks by extracting metric vehicle motion from pixels and matching the resulting trajectory shape against OpenStreetMap road networks.
 
 ## Pipeline Overview
 
@@ -43,5 +43,5 @@ Driving Video (MP4 / MOV / WEBM / MKV)
 
 - **Zero GPS / HUD Cheating:** Bottom 16-20% dashcam overlay strips are masked prior to VO and OCR, and `_HUD_REJECT_RE` strips GPS coordinates, speeds (`MPH`, `km/h`), dates, timestamps, and dashcam brand strings before any sign token is accepted.
 - **Calibrated Abstention (`p_null`):** Every localization run computes an explicit null-hypothesis probability over the matched trajectory's shape error, local bend residuals, and scale consistency. Wrong-country regions abstain cleanly (0/27 false locks on the Luxembourg control shard).
-- **Lean Local Storage:** Raw `.osm.pbf` extracts are compiled on the fly into compact memory-mappable binary shards by `rust/driftgeist-compile` and deleted immediately. Users can cap storage at 2 GB (Lean), 8 GB (Balanced), or 32 GB (Wide), prune caches by LRU, or delete any individual city map or regional shard from the UI.
+- **Lean Local Storage:** Raw `.osm.pbf` extracts are compiled on the fly into compact memory-mappable binary shards by `rust/routekey-compile` and deleted immediately. Users can cap storage at 2 GB (Lean), 8 GB (Balanced), or 32 GB (Wide), prune caches by LRU, or delete any individual city map or regional shard from the UI.
 - **Cross-Platform Execution:** Pure Python, PyTorch, OpenCV, ONNX Runtime, and Numba with native CUDA, Apple Silicon MPS, and CPU support (no custom CUDA C++ extensions).

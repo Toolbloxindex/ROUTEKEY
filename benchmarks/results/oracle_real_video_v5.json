@@ -1,6 +1,6 @@
 {
-  "version": "5.0.0",
-  "suite": "DRIFTGEIST v5.0.0 PRIMARY BENCHMARK",
+  "version": "1.0.0",
+  "suite": "ROUTEKEY v1.0.0 PRIMARY BENCHMARK",
   "fov_mode": "auto (zero GT camera metadata)",
   "city_pass": 8,
   "city_strict_pass": 8,

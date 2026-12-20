@@ -30,8 +30,8 @@ jobs:
 
       - name: Syntax check Python and JS
         run: |
-          python -m py_compile driftgeist/*.py run.py
-          node --check driftgeist/web/app.js
+          python -m py_compile routekey/*.py run.py
+          node --check routekey/web/app.js
 
       - name: Run CPU test suite
         env:
@@ -46,6 +46,6 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Build and test driftgeist-compile
-        working-directory: rust/driftgeist-compile
+      - name: Build and test routekey-compile
+        working-directory: rust/routekey-compile
         run: cargo test --release

@@ -1,16 +1,16 @@
-# DRIFTGEIST
+# ROUTEKEY
 
 **Global GPS-free driving video geolocation from OpenStreetMap road geometry.**
 
-[![CI](https://github.com/Toolbloxindex/driftgeist/actions/workflows/ci.yml/badge.svg)](https://github.com/Toolbloxindex/driftgeist/actions/workflows/ci.yml)
+[![CI](https://github.com/Toolbloxindex/routekey/actions/workflows/ci.yml/badge.svg)](https://github.com/Toolbloxindex/routekey/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 
-DRIFTGEIST takes any clean driving video (dashcam, smartphone, or action camera) with **zero GPS, zero EXIF coordinates, and zero HUD watermark reading**, extracts metric vehicle motion from pixels, and pinpoints the exact route on OpenStreetMap. It works globally across right-hand and left-hand traffic, runs locally on **macOS Apple Silicon (MPS)**, **Linux (CUDA)**, and **CPU**, and never requires downloading multi-gigabyte global map dumps up front.
+ROUTEKEY takes any clean driving video (dashcam, smartphone, or action camera) with **zero GPS, zero EXIF coordinates, and zero HUD watermark reading**, extracts metric vehicle motion from pixels, and pinpoints the exact route on OpenStreetMap. It works globally across right-hand and left-hand traffic, runs locally on **macOS Apple Silicon (MPS)**, **Linux (CUDA)**, and **CPU**, and never requires downloading multi-gigabyte global map dumps up front.
 
-![DRIFTGEIST v5.0.0 live localization on 477,406-edge Karlsruhe regional shard](docs/assets/hero_karlsruhe_match.png)
+![ROUTEKEY v1.0.0 live localization on 477,406-edge Karlsruhe regional shard](docs/assets/hero_karlsruhe_match.png)
 
-> **Demo video (12s accelerated playback, Dark vector + Satellite view):** [`docs/assets/driftgeist_demo.mp4`](docs/assets/driftgeist_demo.mp4) (`PINPOINT LOCK 99.8%`, `3.1 m` symmetric error, `100.0%` overlap over 477,406 road edges)
+> **Demo video (14s accelerated playback, Dark vector + Satellite view):** [`docs/assets/routekey_demo.mp4`](docs/assets/routekey_demo.mp4) (`PINPOINT LOCK 99.8%`, `3.1 m` symmetric error, `100.0%` overlap over 477,406 road edges)
 
 ---
 
@@ -45,8 +45,8 @@ DRIFTGEIST takes any clean driving video (dashcam, smartphone, or action camera)
 ### Install and Run (macOS & Linux)
 
 ```bash
-git clone https://github.com/Toolbloxindex/driftgeist.git
-cd driftgeist
+git clone https://github.com/Toolbloxindex/routekey.git
+cd routekey
 
 python3 -m venv .venv
 source .venv/bin/activate
@@ -55,7 +55,7 @@ source .venv/bin/activate
 pip install -e ".[neural]"
 
 # Launch the web workbench (opens http://127.0.0.1:8780)
-driftgeist --port 8780
+routekey --port 8780
 # or: python run.py --port 8780
 ```
 
@@ -63,7 +63,7 @@ Want a lighter CPU-only install with zero neural weights downloaded?
 
 ```bash
 pip install -e .
-driftgeist --port 8780
+routekey --port 8780
 ```
 
 Want optional neural radial lens calibration (`AnyCalib`, ~1.2 GB cached on first use) for heavily barrel-distorted wide-angle dashcams and GoPros?
@@ -75,14 +75,14 @@ pip install -e ".[calibration]"
 Want country/state Geofabrik shard compilation (needed for Worldwide Auto Discovery)? Build the included Rust PBF compiler once (~20 seconds):
 
 ```bash
-cd rust/driftgeist-compile
+cd rust/routekey-compile
 cargo build --release
 cd ../..
 ```
 
 ---
 
-## Benchmark Results (v5.0.0)
+## Benchmark Results (v1.0.0)
 
 All evaluations below use **pure `Auto` FOV (zero ground-truth camera metadata)**, **zero GPS/HUD inputs**, and real driving videos across Germany (KITTI Raw, RHT), California (comma2k19, RHT), the United Kingdom (UK-Road-DashCam, LHT wide-angle dashcam), and Portugal (sky-pitched smartphone mount).
 
@@ -94,7 +94,7 @@ A route passes when top-1 symmetric route error is `<= 30 m` and bidirectional r
 | **Held-Out Suite A** (2 KITTI, 2 SF, 2 UK LHT) | **3 / 4 (75.0%)** | 3 / 6 (50.0%) | | **0 / 6 (0.0%)** |
 | **Blind Final Suite** (2 KITTI, 2 SF, 2 UK LHT) | **3 / 3 (100.0%)** | 3 / 6 (50.0%) | Karlsruhe 477k (`0018`): **PASS (3.4 m)** | **0 / 6 (0.0%)** |
 | **Combined 20-Drive Benchmark** | **14 / 15 (93.3%)** | 14 / 20 (70.0%) | UK Cheshire wide dashcams: **6/6 (100%)** | **0 / 20 (0.0%)** |
-| **Zero-Peek Blind v5** (7 brand-new unseen drives, run cold) | **2 / 4 (50.0%)** | 2 / 7 (28.6%) | `2011_10_03_0027`: **2.5 m City / 2.6 m KA477k / 2.4 m BW2.1M** | **0 / 7 (0.0%)** |
+| **Zero-Peek Blind Suite** (7 brand-new unseen drives, run cold) | **2 / 4 (50.0%)** | 2 / 7 (28.6%) | `2011_10_03_0027`: **2.5 m City / 2.6 m KA477k / 2.4 m BW2.1M** | **0 / 7 (0.0%)** |
 | **All 27 Real-World Drives Combined** | **16 / 19 (84.2%)** | 16 / 27 (59.3%) | | **0 / 27 (0.0%)** |
 | **Lisbon 180s Real Smartphone Video** (sky-pitched) | **PINPOINT_LOCK** | | City 4 km: **100.0%**; Portugal 2.38M: **99.6%** (`p_null=0.0037`) | |
 | **Zero-Download Mac/CPU Mode** (`aspect_prior` + `alt_optics_vo`) | **5 / 5 (100.0%)** | 5 / 5 (100.0%) | Tested on `uk_002`, `uk_003`, `uk_004`, `comma_sf`, `0027` | |
@@ -124,11 +124,11 @@ CUDA_VISIBLE_DEVICES="" pytest -v tests/
 
 ## Ethics, Privacy & Responsible Use
 
-DRIFTGEIST was built as a computer-vision and spatial-privacy research project demonstrating how much location information is embedded purely in turn geometry and road kinematics, even when GPS metadata and video overlays are stripped.
+ROUTEKEY was built as a computer-vision and spatial-privacy research project demonstrating how much location information is embedded purely in turn geometry and road kinematics, even when GPS metadata and video overlays are stripped.
 
 - All dashcam HUD regions and GPS/timestamp/speed strings are strictly masked and rejected by design.
 - Uploaded raw videos are cleaned up automatically after preview generation.
-- Please use DRIFTGEIST responsibly for open-source geospatial research, dashcam archiving, privacy-risk auditing, and lawful verification workflows.
+- Please use ROUTEKEY responsibly for open-source geospatial research, dashcam archiving, privacy-risk auditing, and lawful verification workflows.
 
 ---
 
