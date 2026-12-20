@@ -2,15 +2,16 @@
 
 **Global GPS-free driving video geolocation from OpenStreetMap road geometry.**
 
-[![CI](https://github.com/Toolbloxindex/routekey/actions/workflows/ci.yml/badge.svg)](https://github.com/Toolbloxindex/routekey/actions/workflows/ci.yml)
+[![CI](https://github.com/Toolbloxindex/ROUTEKEY/actions/workflows/ci.yml/badge.svg)](https://github.com/Toolbloxindex/ROUTEKEY/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
+[![Project Page](https://img.shields.io/badge/web-tomdco.com-111827.svg)](https://www.tomdco.com/projects/routekey)
 
 ROUTEKEY takes any clean driving video (dashcam, smartphone, or action camera) with **zero GPS, zero EXIF coordinates, and zero HUD watermark reading**, extracts metric vehicle motion from pixels, and pinpoints the exact route on OpenStreetMap. It works globally across right-hand and left-hand traffic, runs locally on **macOS Apple Silicon (MPS)**, **Linux (CUDA)**, and **CPU**, and never requires downloading multi-gigabyte global map dumps up front.
 
-![ROUTEKEY v1.0.0 live localization on 477,406-edge Karlsruhe regional shard](docs/assets/hero_karlsruhe_match.png)
+![ROUTEKEY v1.0.0 Zero-Clue Worldwide Auto Discovery live demo (2,099,275 edges, PINPOINT LOCK 99.4%)](docs/assets/routekey_demo_preview.gif)
 
-> **Demo video (14s accelerated playback, Dark vector + Satellite view):** [`docs/assets/routekey_demo.mp4`](docs/assets/routekey_demo.mp4) (`PINPOINT LOCK 99.8%`, `3.1 m` symmetric error, `100.0%` overlap over 477,406 road edges)
+> **Full HD demo videos:** [Zero-Clue Worldwide Auto Discovery (`18s`, 2.1M edges, `PINPOINT LOCK 99.4%`)](docs/assets/routekey_zero_clue_demo.mp4) · [477k Karlsruhe Satellite & Dark Playback (`14s`, `3.1 m` error, `100.0%` overlap)](docs/assets/routekey_demo.mp4) · [Project writeup on tomdco.com](https://www.tomdco.com/projects/routekey)
 
 ---
 
@@ -24,8 +25,9 @@ ROUTEKEY takes any clean driving video (dashcam, smartphone, or action camera) w
 - **Lean Local Storage Control:** Choose between `Lean` (<= 2 GB), `Balanced` (<= 8 GB), or `Wide` (<= 32 GB) storage budgets, prune caches by LRU, or delete individual cached city maps and regional shards right from the UI.
 
 <details>
-<summary>More screenshots (Dark basemap match, Auto Discovery, Manual Map management)</summary>
+<summary>More screenshots (Satellite match, Dark basemap match, Auto Discovery, Manual Map management)</summary>
 
+![Satellite basemap PINPOINT LOCK on 477k Karlsruhe shard](docs/assets/hero_karlsruhe_match.png)
 ![Dark vector basemap PINPOINT LOCK](docs/assets/hero_dark_match.png)
 ![Auto Discovery workbench](docs/assets/hero_auto_discovery.png)
 ![Manual Map and Installed Maps management](docs/assets/hero_manual_maps.png)
@@ -45,8 +47,8 @@ ROUTEKEY takes any clean driving video (dashcam, smartphone, or action camera) w
 ### Install and Run (macOS & Linux)
 
 ```bash
-git clone https://github.com/Toolbloxindex/routekey.git
-cd routekey
+git clone https://github.com/Toolbloxindex/ROUTEKEY.git
+cd ROUTEKEY
 
 python3 -m venv .venv
 source .venv/bin/activate
@@ -78,6 +80,14 @@ Want country/state Geofabrik shard compilation (needed for Worldwide Auto Discov
 cd rust/routekey-compile
 cargo build --release
 cd ../..
+```
+
+### Run with Docker (Includes Rust PBF Compiler)
+
+```bash
+# Lean CPU image (or pass --build-arg INSTALL_EXTRAS=neural for StreetCLIP + PyTorch)
+docker build -t routekey .
+docker run --rm -p 8780:8780 -v routekey_cache:/app/cache routekey
 ```
 
 ---
@@ -126,6 +136,25 @@ A route passes when top-1 symmetric route error is `<= 30 m` and bidirectional r
 
 ---
 
+## Frequently Asked Questions
+
+### Can you geolocate a driving video with no GPS, EXIF, or timestamps?
+**Yes.** RouteKey strips and ignores file metadata, needs zero UTC timestamps, and rejects dashcam HUD overlays. It extracts metric speed and turn geometry directly from video frames and matches that trajectory against OpenStreetMap road topology.
+
+### Do I need to download the entire OpenStreetMap planet file?
+**No.** In **Manual Map** mode, loading a city extract fetches only a few megabytes via Overpass in seconds. In **Zero-Clue Worldwide Auto Discovery** mode, StreetCLIP ranks 554 Geofabrik regions worldwide, streams only the top candidate `.osm.pbf`, compiles it locally with the native Rust compiler, deletes the raw PBF immediately, and stops as soon as a calibrated lock is verified.
+
+### How long does a driving video need to be to reveal a location?
+It depends on turn richness rather than duration alone. Urban or residential routes with 4 to 6 discrete turns often collapse to a single unique street in **60 to 120 seconds**. RouteKey reports this exact **Anonymity Cutoff** timestamp in the workbench UI so you can see when earlier footage stops being anonymous. Straight, turnless highways remain geometrically ambiguous and are reported honestly as inconclusive.
+
+### Does RouteKey read dashcam watermarks, speed displays, or GPS text?
+**No.** HUD regions are masked before visual odometry, and the optional Stage 3.5 street-sign OCR strictly filters out timestamps, coordinates, speed overlays, and dashcam brand strings while never overriding geometric safety gates.
+
+### Does it run locally on Mac (Apple Silicon) or CPU without an NVIDIA GPU?
+**Yes.** RouteKey runs on Apple Silicon (Metal MPS), Linux (CUDA), and CPU. The zero-download `aspect_prior` + `alt_optics_vo` fallback scored **5/5 (100.0%)** across UK wide-angle dashcams, California, and Germany on lean Mac/CPU setups without downloading neural calibration weights.
+
+---
+
 ## Architecture & Development
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for a full breakdown of Stages 0 through 3.5, and [`CONTRIBUTING.md`](CONTRIBUTING.md) for development and testing instructions.
@@ -147,7 +176,8 @@ ROUTEKEY was built as a computer-vision and spatial-privacy research project dem
 
 ---
 
-## Author & License
+## Author, Citation & License
 
-Created by **Tomás Correia** ([Toolbloxindex](https://github.com/Toolbloxindex)).  
+Created by **Tomás Correia** ([GitHub](https://github.com/Toolbloxindex) · [X](https://x.com/tomdcore) · [tomdco.com](https://www.tomdco.com/projects/routekey)).  
+If you use or write about RouteKey, please cite [`CITATION.cff`](CITATION.cff) or link to `https://github.com/Toolbloxindex/ROUTEKEY`.  
 Released under the [MIT License](LICENSE).

@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+message: "If you use or write about RouteKey, please credit Tomas Correia and cite the repository or project page."
+title: "RouteKey: Global GPS-Free Driving Video Geolocation from OpenStreetMap Road Geometry"
+type: software
+version: "1.0.0"
+date-released: "2026-12-20"
+license: MIT
+authors:
+  - family-names: Correia
+    given-names: "Tomás"
+    website: "https://www.tomdco.com/"
+repository-code: "https://github.com/Toolbloxindex/ROUTEKEY"
+url: "https://www.tomdco.com/projects/routekey"
+keywords:
+  - geolocation
+  - osint
+  - geoint
+  - computer-vision
+  - visual-odometry
+  - openstreetmap
+  - dashcam
+  - privacy
+  - rust
+  - python

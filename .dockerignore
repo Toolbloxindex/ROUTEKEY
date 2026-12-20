@@ -1,0 +1,16 @@
+.git
+.venv
+__pycache__
+*.pyc
+.pytest_cache
+cache/
+benchmarks/data/
+benchmarks/data_heldout/
+benchmarks/data_blind_final/
+benchmarks/data_blind_v5/
+benchmarks/ui_screenshots/
+rust/routekey-compile/target/
+dist/
+build/
+*.egg-info/
+.DS_Store
