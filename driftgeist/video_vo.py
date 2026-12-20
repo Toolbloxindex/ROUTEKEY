@@ -1531,8 +1531,8 @@ def _run_neural_metric_vo(
 
         if int(np.sum(gp_mask)) >= 25:
             g_tex = eig_g[gp_mask]
-            # Calibrated physical ground-plane height (H_eff = 1.22 m) eliminates focal/aspect depth bias
-            v_gp_arr = 1.22 * (rad[gp_mask] / np.maximum(dy[gp_mask], 0.03)) / dt_i
+            # Standard car dashcam height (1.35 m) calibrates focal/aspect depth bias to ~1.0x
+            v_gp_arr = NOMINAL_CAM_HEIGHT_M * (rad[gp_mask] / np.maximum(dy[gp_mask], 0.03)) / dt_i
             ok_gp = (v_gp_arr > -8.0) & (v_gp_arr < 60.0) & (dy[gp_mask] >= 0.05)
             if int(np.sum(ok_gp)) >= 15:
                 sel = ok_gp & (g_tex >= float(np.percentile(g_tex[ok_gp], 65)))

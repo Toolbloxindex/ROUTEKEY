@@ -81,8 +81,15 @@
       <symbol id="i-upload" viewBox="0 0 16 16">
         <path d="M8 10.25V2.5M4.75 5.5 8 2.25l3.25 3.25M2.75 10.25v3h10.5v-3" />
       </symbol>
-      <symbol id="i-shield" viewBox="0 0 16 16">
-        <path d="M8 1.75 2.75 3.75v4c0 3.1 2.2 5.4 5.25 6.5 3.05-1.1 5.25-3.4 5.25-6.5v-4L8 1.75Z" />
+      <symbol id="i-stop" viewBox="0 0 16 16">
+        <rect x="4" y="4" width="8" height="8" rx="0.75" />
+      </symbol>
+      <symbol id="i-scan" viewBox="0 0 16 16">
+        <path d="M2.25 5.25v-3h3M10.75 2.25h3v3M13.75 10.75v3h-3M5.25 13.75h-3v-3" />
+        <circle cx="8" cy="8" r="2.25" />
+      </symbol>
+      <symbol id="i-map" viewBox="0 0 16 16">
+        <path d="M1.75 3.75 5.75 2.25l4.5 1.5 4-1.5v10l-4 1.5-4.5-1.5-4 1.5v-10ZM5.75 2.25v10M10.25 3.75v10" />
       </symbol>
       <symbol id="i-film" viewBox="0 0 16 16">
         <rect x="1.75" y="3.25" width="12.5" height="9.5" rx="1" />
@@ -105,12 +112,13 @@
         <svg class="ico ico-16 brand-mark" aria-hidden="true"><use href="#i-mark" /></svg>
         <span class="brand-word">DRIFTGEIST</span>
         <span class="brand-ver mono" id="brandVersion">v—</span>
+        <span class="wf-badge mono" id="workflowBadge" title="Active workflow">AUTO DISCOVERY</span>
       </div>
 
       <div class="tb-sep" aria-hidden="true"></div>
 
       <div class="tb-group tb-map" title="Active road graph">
-        <span class="tb-label">ACTIVE MAP</span>
+        <span class="tb-label tb-map-label">ACTIVE MAP</span>
         <span class="tb-map-name" id="activeMapName">—</span>
         <span class="tb-tag mono" id="activeMapSource">—</span>
         <span class="tb-meta mono" id="activeMapMeta">— edges · — km</span>
@@ -120,9 +128,10 @@
 
       <div class="tb-group tb-sys" title="Compute host reported by /api/status">
         <span class="conn-dot" id="serverDot" aria-hidden="true"></span>
-        <span class="tb-label">HOST</span>
+        <span class="tb-label tb-host-label">HOST</span>
         <span class="tb-meta mono tb-chip" id="sysChip">—</span>
         <span class="tb-meta mono" id="sysCores">— cores</span>
+        <span class="accel mono" id="accelTag" title="Visual odometry accelerator">VO —</span>
         <span class="cap mono" id="capDepth" title="Optional metric depth estimator (CUDA or Apple Metal MPS)">DEPTH —</span>
         <span class="cap mono" id="capRust" title="Native shard compiler (driftgeist-compile)">COMPILER —</span>
       </div>
@@ -130,7 +139,7 @@
       <div class="tb-sep" aria-hidden="true"></div>
 
       <div class="tb-group tb-status">
-        <span class="tb-label">SOLVE</span>
+        <span class="tb-label tb-solve-label">SOLVE</span>
         <span class="tb-meta mono" id="solveTime">—</span>
         <div class="status-badge st-idle" id="statusBadge" role="status" aria-live="polite">
           <span class="st-dot" aria-hidden="true"></span>
@@ -144,9 +153,208 @@
       <!-- ==================================================================
            LEFT RAIL
            ================================================================== -->
-      <aside class="rail" aria-label="Scope and analysis controls">
-        <!-- 1. GEOGRAPHIC SCOPE & CLUES -->
-        <section class="sec" aria-labelledby="secScopeTitle">
+      <aside class="rail mode-auto" id="rail" aria-label="Workflow controls">
+        <!-- Sections are ordered per workflow mode via CSS `order` (see styles.css: Workflow modes). -->
+
+        <!-- WORKFLOW MODE SWITCH -->
+        <div class="mode-bar" id="modeBar">
+          <div class="mode-switch" role="tablist" aria-label="Workflow mode">
+            <button type="button" role="tab" class="mode-tab" id="modeAutoBtn" data-wf="auto" aria-selected="true">
+              <svg class="ico ico-14" aria-hidden="true"><use href="#i-scan" /></svg>
+              <span>Auto Discovery</span>
+            </button>
+            <button type="button" role="tab" class="mode-tab" id="modeManualBtn" data-wf="manual" aria-selected="false" tabindex="-1">
+              <svg class="ico ico-14" aria-hidden="true"><use href="#i-map" /></svg>
+              <span>Manual Map</span>
+            </button>
+          </div>
+          <p class="mode-desc" id="modeDesc">Drop any driving clip. The covering region is discovered worldwide; no map selection needed.</p>
+        </div>
+
+        <!-- DRIVING VIDEO (shared by both modes) -->
+        <section class="sec" id="secVideo" aria-labelledby="secVideoTitle">
+          <header class="sec-head">
+            <h2 class="sec-title" id="secVideoTitle">Driving Video</h2>
+            <span class="sec-meta mono" id="videoFileState">NO CLIP</span>
+          </header>
+          <div class="dropzone" id="videoDropzone" tabindex="0" role="button" aria-describedby="dropzoneMeta">
+            <input type="file" id="videoFileInput" accept=".mp4,.mov,.webm,.mkv,video/mp4,video/quicktime,video/webm,video/x-matroska" hidden />
+            <svg class="ico ico-16" aria-hidden="true"><use href="#i-upload" /></svg>
+            <div class="dz-text">
+              <div class="dz-title" id="dropzoneTitle">Drop a driving clip or click to browse</div>
+              <div class="dz-meta mono" id="dropzoneMeta">.MP4 · .MOV · .WEBM · .MKV</div>
+            </div>
+            <button type="button" class="btn btn-icon btn-ghost hidden" id="videoClearBtn" title="Clear selected clip" aria-label="Clear selected clip">
+              <svg class="ico ico-14" aria-hidden="true"><use href="#i-x" /></svg>
+            </button>
+          </div>
+          <div class="notice hidden" id="videoNotice" role="alert"></div>
+
+          <details class="ref-clips" id="refClips">
+            <summary>
+              <span>Reference clips</span>
+              <span class="mono" id="refClipCount">—</span>
+            </summary>
+            <p class="hint hint-tight">Local ground-truth set. <b>Run</b> auto-loads the covering map, so it works in either mode with no map loaded.</p>
+            <ul class="ref-list" id="refClipList"></ul>
+          </details>
+        </section>
+
+        <!-- AUTO: STORAGE BUDGET -->
+        <section class="sec auto-only" id="secTier" aria-labelledby="secTierTitle">
+          <header class="sec-head">
+            <h2 class="sec-title" id="secTierTitle">Storage Budget</h2>
+            <span class="sec-meta mono" id="tierMeta">BALANCED</span>
+          </header>
+          <div class="tier-group" id="tierGroup" role="radiogroup" aria-labelledby="secTierTitle">
+            <button type="button" class="tier" role="radio" data-tier="lean" aria-checked="false">
+              <span class="tier-name">Lean</span>
+              <span class="tier-cap mono" data-role="cap">&le; 2 GB</span>
+              <span class="tier-sub mono" data-role="sub">1w · evict</span>
+            </button>
+            <button type="button" class="tier" role="radio" data-tier="balanced" aria-checked="true">
+              <span class="tier-name">Balanced</span>
+              <span class="tier-cap mono" data-role="cap">&le; 8 GB</span>
+              <span class="tier-sub mono" data-role="sub">2 workers</span>
+            </button>
+            <button type="button" class="tier" role="radio" data-tier="wide" aria-checked="false">
+              <span class="tier-name">Wide</span>
+              <span class="tier-cap mono" data-role="cap">&le; 32 GB</span>
+              <span class="tier-sub mono" data-role="sub">3 workers</span>
+            </button>
+          </div>
+          <p class="hint hint-tight" id="tierDesc">Prefetches and compiles 2 regions in parallel; retains an 8 GB LRU regional cache.</p>
+        </section>
+
+        <!-- CLUES & ENGINE (shared; region hint is Auto-only) -->
+        <section class="sec" id="secEngine" aria-labelledby="secEngineTitle">
+          <header class="sec-head">
+            <h2 class="sec-title" id="secEngineTitle">Clues &amp; Engine</h2>
+            <span class="sec-meta mono" id="engineMeta">OPTIONAL</span>
+          </header>
+          <div class="field auto-only">
+            <label class="field-label" for="regionHintInput">Region hint</label>
+            <input
+              type="text"
+              id="regionHintInput"
+              class="input"
+              placeholder="Optional clue: Europe, Germany, Portugal, California..."
+              spellcheck="false"
+              maxlength="120"
+              autocomplete="off"
+            />
+          </div>
+          <div class="field-row">
+            <span class="field-label" id="drivingSideLabel">Driving side</span>
+            <div class="seg" id="drivingSideGroup" role="group" aria-labelledby="drivingSideLabel">
+              <button type="button" class="seg-btn" data-side="auto" aria-pressed="true">Auto</button>
+              <button type="button" class="seg-btn" data-side="RHT" aria-pressed="false" title="Right-hand traffic">RHT</button>
+              <button type="button" class="seg-btn" data-side="LHT" aria-pressed="false" title="Left-hand traffic">LHT</button>
+            </div>
+          </div>
+          <div class="engine-grid">
+            <div class="field field-inline" title="Offline (recommended): uses the full clip with multi-anchor bidirectional MAP for the highest accuracy. Live: strict causal streaming with zero future lookahead. Fixed Lag: bounded look-ahead smoothing.">
+              <label class="field-label" for="inferenceModeSelect">Inference</label>
+              <select id="inferenceModeSelect" class="select" title="Offline (recommended): uses the full clip with multi-anchor bidirectional MAP for the highest accuracy. Live: strict causal streaming with zero future lookahead. Fixed Lag: bounded look-ahead smoothing.">
+                <option value="offline" selected>Offline (Best · Full MAP)</option>
+                <option value="live">Live (Strict Causal)</option>
+                <option value="fixed_lag">Fixed Lag</option>
+              </select>
+            </div>
+            <div class="field field-inline" title="Visual odometry engine used to recover metric speed and yaw rate from the clip.">
+              <label class="field-label" for="speedEstimatorSelect">VO engine</label>
+              <select id="speedEstimatorSelect" class="select">
+                <option value="neural" selected>Neural Metric VO (Best)</option>
+                <option value="ground_plane">Ground Plane (CPU)</option>
+                <option value="fused">Fused (GP + Depth)</option>
+                <option value="depth">Metric Depth</option>
+              </select>
+            </div>
+            <div class="field field-half">
+              <label class="field-label" for="fovSelect">Camera FOV</label>
+              <select id="fovSelect" class="select mono-num">
+                <option value="auto" selected>Auto (82°)</option>
+              </select>
+            </div>
+            <div class="field field-half">
+              <label class="field-label" for="maxDurationSelect">Max duration</label>
+              <select id="maxDurationSelect" class="select mono-num">
+                <option value="45">45 s</option>
+                <option value="60">60 s</option>
+                <option value="90">90 s</option>
+                <option value="120">120 s</option>
+                <option value="180" selected>180 s</option>
+                <option value="240">240 s</option>
+                <option value="300">300 s</option>
+              </select>
+            </div>
+          </div>
+          <p class="hint hint-tight hidden" id="accelNote">Neural VO accelerates on CUDA or Apple Silicon (MPS); CPU host will fall back to Ground Plane.</p>
+        </section>
+
+        <!-- AUTO: PRIMARY ACTION -->
+        <section class="sec auto-only" id="secAutoRun" aria-label="Auto Discovery actions">
+          <div class="action-bar">
+            <button type="button" class="btn btn-primary action-main" id="autoLocateBtn" disabled>
+              <svg class="ico ico-14" aria-hidden="true"><use href="#i-globe" /></svg>
+              <span id="autoLocateLabel">Auto-Locate Worldwide</span>
+            </button>
+            <button type="button" class="btn btn-cancel hidden" id="autoCancelBtn" title="Cancel the running discovery job">
+              <svg class="ico ico-14" aria-hidden="true"><use href="#i-stop" /></svg>
+              <span>Cancel</span>
+            </button>
+          </div>
+          <div class="notice hidden" id="autoNotice" role="alert"></div>
+        </section>
+
+        <!-- AUTO: LIVE STREAMING TELEMETRY -->
+        <section class="sec auto-only stream hidden" id="autoStreamPanel" aria-label="Auto Discovery telemetry">
+          <details class="stream-box" id="autoStreamDetails" open>
+            <summary class="stream-head">
+              <span class="sec-title">Discovery Telemetry</span>
+              <span class="stream-state mono" id="autoStreamState">IDLE</span>
+              <span class="stream-elapsed mono" id="autoElapsed">00:00</span>
+            </summary>
+            <div class="stream-body">
+              <ol class="pipeline" id="autoPipeline" aria-label="Pipeline stages">
+                <li class="pipe-step" data-stage="vo"><span class="pipe-idx mono">1</span><span class="pipe-name">Neural VO</span></li>
+                <li class="pipe-step" data-stage="geo"><span class="pipe-idx mono">2</span><span class="pipe-name">Visual Geo-Prior</span></li>
+                <li class="pipe-step" data-stage="search"><span class="pipe-idx mono">3</span><span class="pipe-name">Regional Search</span></li>
+                <li class="pipe-step" data-stage="verdict"><span class="pipe-idx mono">4</span><span class="pipe-name">Verdict</span></li>
+              </ol>
+              <p class="stream-msg" id="autoStageMsg" aria-live="polite">—</p>
+              <dl class="stream-kv mono hidden" id="autoVoStats"></dl>
+
+              <div class="stream-block hidden" id="autoGeoBlock">
+                <div class="stream-sub">
+                  <span>Country prior · StreetCLIP</span>
+                  <span class="mono" id="autoGeoMeta">—</span>
+                </div>
+                <ol class="geo-bars" id="autoGeoList"></ol>
+              </div>
+
+              <div class="stream-block hidden" id="autoRegionBlock">
+                <div class="stream-sub">
+                  <span>Region search &amp; eviction</span>
+                  <span class="mono" id="autoRegionMeta">0 / 0</span>
+                </div>
+                <ol class="region-feed" id="autoRegionFeed"></ol>
+                <div class="stream-storage hidden" id="autoStorageLine">
+                  <div class="stream-storage-head mono">
+                    <span>Cache</span>
+                    <span id="autoStorageText">—</span>
+                  </div>
+                  <div class="meter"><span class="meter-seg seg-shards" id="autoStorageBar"></span></div>
+                </div>
+              </div>
+
+              <div class="stream-verdict hidden" id="autoVerdict" role="status"></div>
+            </div>
+          </details>
+        </section>
+
+        <!-- 1. GEOGRAPHIC SCOPE & CLUES (Manual) -->
+        <section class="sec manual-only" id="secScope" aria-labelledby="secScopeTitle">
           <header class="sec-head">
             <h2 class="sec-title" id="secScopeTitle">Geographic Scope &amp; Clues</h2>
             <span class="sec-meta mono" id="clueStatus">IDLE</span>
@@ -180,20 +388,15 @@
             </button>
           </form>
 
-          <div class="field-row">
-            <span class="field-label" id="drivingSideLabel">Driving side</span>
-            <div class="seg" id="drivingSideGroup" role="group" aria-labelledby="drivingSideLabel">
-              <button type="button" class="seg-btn" data-side="auto" aria-pressed="true">Auto</button>
-              <button type="button" class="seg-btn" data-side="RHT" aria-pressed="false">RHT</button>
-              <button type="button" class="seg-btn" data-side="LHT" aria-pressed="false">LHT</button>
+          <div class="radius-row">
+            <label class="field-label" for="radiusInput">City radius</label>
+            <input type="range" id="radiusSlider" class="range" min="1" max="50" step="0.5" value="3" aria-label="City radius slider (1–50 km; type larger values)" />
+            <div class="num-wrap">
+              <input type="number" id="radiusInput" class="input input-num mono-num" min="0.5" step="0.5" value="3.0" inputmode="decimal" title="Radius in km — uncapped; type any value" />
+              <span class="num-unit mono">km</span>
             </div>
           </div>
-
-          <div class="field-row field-row-slider">
-            <label class="field-label" for="radiusSlider">City radius</label>
-            <input type="range" id="radiusSlider" class="range" min="1.5" max="15" step="0.5" value="3" />
-            <output class="field-value mono" id="radiusValue" for="radiusSlider">3.0 km</output>
-          </div>
+          <p class="hint hint-tight radius-note hidden" id="radiusNote">Large radius (&gt;25 km) slices directly from Geofabrik via native Rust compiler.</p>
 
           <div class="clue-results" id="clueResults" aria-live="polite">
             <p class="hint" id="clueEmpty">
@@ -218,7 +421,7 @@
         </section>
 
         <!-- 2. INSTALLED MAPS & STORAGE -->
-        <section class="sec" aria-labelledby="secInstalledTitle">
+        <section class="sec manual-only" id="secInstalled" aria-labelledby="secInstalledTitle">
           <header class="sec-head">
             <h2 class="sec-title" id="secInstalledTitle">Installed Maps &amp; Shards</h2>
             <span class="sec-meta mono" id="installedCount">0</span>
@@ -243,8 +446,13 @@
               <select id="pruneTarget" class="select select-sm mono">
                 <option value="256">256 MB</option>
                 <option value="512">512 MB</option>
-                <option value="1024" selected>1024 MB</option>
+                <option value="1024">1024 MB</option>
                 <option value="1536">1536 MB</option>
+                <option value="2048" selected>2048 MB</option>
+                <option value="4096">4096 MB</option>
+                <option value="8192">8192 MB</option>
+                <option value="16384">16384 MB</option>
+                <option value="32768">32768 MB</option>
               </select>
               <button type="button" class="btn btn-sm" id="pruneBtn">
                 <svg class="ico ico-14" aria-hidden="true"><use href="#i-trash" /></svg>
@@ -256,11 +464,11 @@
         </section>
 
         <!-- 3. ANALYSIS INPUT -->
-        <section class="sec sec-analysis" aria-label="Analysis input">
+        <section class="sec sec-analysis manual-only" id="secAnalysis" aria-label="Manual analysis">
           <div class="tabs" role="tablist" aria-label="Analysis mode">
             <button type="button" role="tab" class="tab" id="tabVideo" aria-selected="true" aria-controls="paneVideo">
               <svg class="ico ico-14" aria-hidden="true"><use href="#i-film" /></svg>
-              Video Geolocation
+              Locate Video
             </button>
             <button type="button" role="tab" class="tab" id="tabBenchmark" aria-selected="false" aria-controls="paneBenchmark" tabindex="-1">
               <svg class="ico ico-14" aria-hidden="true"><use href="#i-route" /></svg>
@@ -270,108 +478,14 @@
 
           <!-- VIDEO GEOLOCATION -->
           <div class="pane" id="paneVideo" role="tabpanel" aria-labelledby="tabVideo">
-            <div class="dropzone" id="videoDropzone" tabindex="0" role="button" aria-describedby="dropzoneMeta">
-              <input type="file" id="videoFileInput" accept=".mp4,.mov,.webm,.mkv,video/mp4,video/quicktime,video/webm,video/x-matroska" hidden />
-              <svg class="ico ico-16" aria-hidden="true"><use href="#i-upload" /></svg>
-              <div class="dz-text">
-                <div class="dz-title" id="dropzoneTitle">Drop a driving clip or click to browse</div>
-                <div class="dz-meta mono" id="dropzoneMeta">.MP4 · .MOV · .WEBM · .MKV</div>
-              </div>
-              <button type="button" class="btn btn-icon btn-ghost hidden" id="videoClearBtn" title="Clear selected clip" aria-label="Clear selected clip">
-                <svg class="ico ico-14" aria-hidden="true"><use href="#i-x" /></svg>
-              </button>
-            </div>
-
-            <div class="privacy" id="privacyRow">
-              <svg class="ico ico-14 privacy-ico" aria-hidden="true"><use href="#i-shield" /></svg>
-              <div class="privacy-copy">
-                <label class="privacy-title" for="privacyToggle">
-                  Privacy Blur <span class="tag mono" id="privacyState">FAIL-CLOSED</span>
-                </label>
-                <p class="privacy-desc" id="privacyDesc">35×35 blur before optical flow; raw upload deleted immediately; fail-closed preview.</p>
-                <p class="privacy-warn hidden" id="privacyWarn">Blur disabled — the unblurred clip will be transcoded and served back for preview.</p>
-              </div>
-              <input type="checkbox" class="switch" id="privacyToggle" role="switch" checked aria-describedby="privacyDesc" />
-            </div>
-
-            <div class="grid-2x2">
-              <div class="field" title="Offline (recommended): uses the full clip with multi-anchor bidirectional MAP for highest accuracy. Live: strict causal streaming with zero future lookahead.">
-                <label class="field-label" for="inferenceModeSelect">Inference mode</label>
-                <select id="inferenceModeSelect" class="select">
-                  <option value="offline">Offline (Best · Full MAP)</option>
-                  <option value="live">Live (Strict Causal)</option>
-                  <option value="fixed_lag">Fixed Lag</option>
-                </select>
-              </div>
-              <div class="field">
-                <label class="field-label" for="speedEstimatorSelect">Speed estimator</label>
-                <select id="speedEstimatorSelect" class="select">
-                  <option value="ground_plane">Ground Plane</option>
-                  <option value="fused">Fused (GP + Depth)</option>
-                  <option value="depth">Metric Depth</option>
-                </select>
-              </div>
-              <div class="field">
-                <label class="field-label" for="fovSelect">Camera FOV</label>
-                <select id="fovSelect" class="select mono-num">
-                  <option value="auto">Auto</option>
-                </select>
-              </div>
-              <div class="field">
-                <label class="field-label" for="maxDurationSelect">Max duration</label>
-                <select id="maxDurationSelect" class="select mono-num">
-                  <option value="45">45 s</option>
-                  <option value="60">60 s</option>
-                  <option value="90">90 s</option>
-                  <option value="120">120 s</option>
-                  <option value="180" selected>180 s</option>
-                  <option value="240">240 s</option>
-                </select>
-              </div>
-            </div>
-            <p class="hint hint-tight hidden" id="depthNote">Optional depth estimators require PyTorch + transformers on CUDA or Apple Silicon (MPS). Default Ground Plane runs natively on CPU and beat depth under 35×35 privacy blur.</p>
-
+            <p class="hint">
+              Matches the clip above against the active road graph using the engine settings above.
+            </p>
             <button type="button" class="btn btn-primary btn-block" id="runVideoBtn" disabled>
-              <span id="runVideoLabel">Locate Video</span>
+              <svg class="ico ico-14" aria-hidden="true"><use href="#i-crosshair" /></svg>
+              <span id="runVideoLabel">Locate Video on Active Map</span>
             </button>
-            <div class="notice hidden" id="videoNotice" role="alert"></div>
-
-            <div class="video-card hidden" id="videoPreview">
-              <div class="video-frame">
-                <video id="syncedVideo" playsinline muted preload="metadata"></video>
-                <span class="video-stamp stamp-time mono" id="videoTimestamp">0:00.0</span>
-                <span class="video-stamp stamp-privacy mono hidden" id="videoPrivacyStamp">PRIVACY BLURRED · RAW DELETED</span>
-              </div>
-              <div class="video-meta mono" id="videoMeta">—</div>
-            </div>
-
-            <div class="scorecard scorecard-compact hidden" id="videoScorecard" aria-label="Ground-truth verification">
-              <div class="scorecard-head">
-                <span>Ground-truth verification</span>
-                <span class="mono" id="vsDrive">—</span>
-              </div>
-              <dl class="kv-grid kv-grid-3" id="vsGrid">
-                <div class="kv"><dt>Endpoint</dt><dd class="mono" id="vsEndpoint">—</dd></div>
-                <div class="kv"><dt>Symmetric</dt><dd class="mono" id="vsSymmetric">—</dd></div>
-                <div class="kv"><dt>Overlap</dt><dd class="mono" id="vsOverlap">—</dd></div>
-                <div class="kv"><dt>Rank</dt><dd class="mono" id="vsRank">—</dd></div>
-                <div class="kv"><dt>Strict</dt><dd class="mono" id="vsPass">—</dd></div>
-                <div class="kv"><dt>Best top-3</dt><dd class="mono" id="vsTop3">—</dd></div>
-              </dl>
-              <div class="vs-note hidden" id="vsNote">
-                <span>GT outside active map (out-of-map control)</span>
-                <span class="mono" id="vsVerdict">—</span>
-              </div>
-            </div>
-
-            <details class="ref-clips" id="refClips">
-              <summary>
-                <span>Reference clips</span>
-                <span class="mono" id="refClipCount">—</span>
-              </summary>
-              <p class="hint hint-tight">Local ground-truth set. <b>Run</b> auto-loads the matching local map if the active map doesn't cover the clip.</p>
-              <ul class="ref-list" id="refClipList"></ul>
-            </details>
+            <div class="notice hidden" id="manualVideoNotice" role="alert"></div>
           </div>
 
           <!-- BLIND ROUTE BENCHMARK -->
@@ -439,6 +553,36 @@
             </div>
           </div>
         </section>
+
+        <!-- RESULT PREVIEW (shared): clean H.264 clip synced to the route playback marker -->
+        <div class="rail-results" id="railResults">
+          <div class="video-card hidden" id="videoPreview">
+            <div class="video-frame">
+              <video id="syncedVideo" playsinline muted preload="metadata"></video>
+              <span class="video-stamp stamp-time mono" id="videoTimestamp">0:00.0</span>
+            </div>
+            <div class="video-meta mono" id="videoMeta">—</div>
+          </div>
+
+          <div class="scorecard scorecard-compact hidden" id="videoScorecard" aria-label="Ground-truth verification">
+            <div class="scorecard-head">
+              <span>Ground-truth verification</span>
+              <span class="mono" id="vsDrive">—</span>
+            </div>
+            <dl class="kv-grid kv-grid-3" id="vsGrid">
+              <div class="kv"><dt>Endpoint</dt><dd class="mono" id="vsEndpoint">—</dd></div>
+              <div class="kv"><dt>Symmetric</dt><dd class="mono" id="vsSymmetric">—</dd></div>
+              <div class="kv"><dt>Overlap</dt><dd class="mono" id="vsOverlap">—</dd></div>
+              <div class="kv"><dt>Rank</dt><dd class="mono" id="vsRank">—</dd></div>
+              <div class="kv"><dt>Strict</dt><dd class="mono" id="vsPass">—</dd></div>
+              <div class="kv"><dt>Best top-3</dt><dd class="mono" id="vsTop3">—</dd></div>
+            </dl>
+            <div class="vs-note hidden" id="vsNote">
+              <span>GT outside active map (out-of-map control)</span>
+              <span class="mono" id="vsVerdict">—</span>
+            </div>
+          </div>
+        </div>
       </aside>
 
       <!-- ==================================================================
@@ -661,7 +805,7 @@
               <span class="assess-state mono" id="assessState">STANDBY</span>
               <span class="assess-mode mono" id="assessMode"></span>
             </div>
-            <p class="assess-text" id="assessText">Load a map, then run a video or a blind benchmark.</p>
+            <p class="assess-text" id="assessText">Drop a driving clip and run Auto-Locate Worldwide, or switch to Manual Map.</p>
           </div>
           <p class="hint hint-tight hidden" id="hypModeNote"></p>
           <ol class="hyp-list" id="hypList"></ol>

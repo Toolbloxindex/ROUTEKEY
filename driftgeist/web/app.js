@@ -1,16 +1,22 @@
 /* ==========================================================================
-   DRIFTGEIST — Trajectory Geolocation Workbench client (API v2)
+   DRIFTGEIST — Trajectory Geolocation Workbench client (API v3)
+
+   Workflows:
+     Auto Discovery (default)  drop any clip -> worldwide region discovery (SSE stream)
+     Manual Map                city extract (uncapped radius) / regional shard -> locate / benchmark
 
    Endpoints:
-     GET  /api/status              host, capabilities, active map, inventory, storage
-     GET  /api/clues/search        geocode + Geofabrik catalog footprint preview
-     POST /api/map/load            city extract | cached map | region shard
-     POST /api/storage/prune       LRU cache hygiene
-     POST /api/locate-video        multipart video geolocation (fail-closed privacy)
-     POST /api/stress-test         blind route benchmark with ground truth
-     GET  /api/benchmarks/samples  local reference clip manifest
-     POST /api/benchmarks/run-sample  1-click reference clip solve (+ GT evaluation)
-     GET  /api/video/{job_id}      blurred preview (served via <video src>)
+     GET  /api/status                     host, accelerators, active map, inventory, storage, tiers
+     POST /api/auto-locate                multipart clip -> text/event-stream discovery telemetry
+     POST /api/auto-locate/{job_id}/cancel  cancel a running discovery job
+     GET  /api/clues/search               geocode + Geofabrik catalog footprint preview
+     POST /api/map/load                   city extract | cached map | region shard
+     POST /api/storage/prune              LRU cache hygiene
+     POST /api/locate-video               multipart video geolocation on the active map
+     POST /api/stress-test                blind route benchmark with ground truth
+     GET  /api/benchmarks/samples         local reference clip manifest
+     POST /api/benchmarks/run-sample      1-click reference clip solve (auto-loads covering map)
+     GET  /api/video/{job_id}             clean H.264 preview (served via <video src>)
    ========================================================================== */
 
 (() => {
@@ -26,6 +32,43 @@
   const VIDEO_EXTS = [".mp4", ".mov", ".webm", ".mkv"];
   const RESULT_FIT_PAD = 64; // px padding when framing a solved route
   const BASEMAP_PREF_KEY = "driftgeist.basemap";
+  const WORKFLOW_PREF_KEY = "driftgeist.workflow";
+  const TIER_PREF_KEY = "driftgeist.storageTier";
+  const LARGE_RADIUS_KM = 25; // above this, city extracts are sliced from Geofabrik natively
+  const MIN_RADIUS_KM = 0.5;
+  const DEFAULT_RADIUS_KM = 3;
+  const GEO_TOP_N = 5;
+
+  const WORKFLOW = {
+    auto: {
+      badge: "AUTO DISCOVERY",
+      desc: "Drop any driving clip. The covering region is discovered worldwide; no map selection needed.",
+      engineTitle: "Clues & Engine",
+      engineMeta: "OPTIONAL",
+    },
+    manual: {
+      badge: "MANUAL MAP",
+      desc: "Load a city extract (uncapped radius) or a regional shard, then locate or benchmark on the active map.",
+      engineTitle: "Video Engine",
+      engineMeta: "ACTIVE MAP",
+    },
+  };
+
+  const TIER_FALLBACK = {
+    lean: "Streams 1 region at a time; deletes non-matching shards immediately to stay under 2 GB.",
+    balanced: "Prefetches & compiles 2 regions in parallel; retains an 8 GB LRU regional cache.",
+    wide: "3-way parallel search across large countries & states; retains a 32 GB cache.",
+  };
+
+  const PIPE_STAGES = ["vo", "geo", "search", "verdict"];
+
+  // Compact status labels for the region feed pills.
+  const SHORT_STATUS = {
+    PINPOINT_LOCK: "LOCK",
+    ROAD_IDENTIFIED: "ROAD",
+    REGION_IDENTIFIED: "REGION",
+    MULTI_MODAL_SYMMETRY: "SYMMETRY",
+  };
 
   // Basemaps: keyless OpenFreeMap dark vector style; Esri Dark Gray Canvas raster fallback
   // (graticule underneath as last resort); Esri World Imagery as the toggleable satellite layer.
@@ -115,7 +158,8 @@
   const MODE_SHORT = { offline: "OFFLINE", live: "LIVE", fixed_lag: "FIXED-LAG" };
 
   const ESTIMATOR_LABEL = {
-    ground_plane: "Ground Plane",
+    neural: "Neural Metric VO (Best)",
+    ground_plane: "Ground Plane (CPU)",
     fused: "Fused (GP + Depth)",
     depth: "Metric Depth",
   };
@@ -139,15 +183,18 @@
 
   const dom = {
     workspace: $("workspace"),
+    rail: $("rail"),
 
     // Top bar
     brandVersion: $("brandVersion"),
+    workflowBadge: $("workflowBadge"),
     activeMapName: $("activeMapName"),
     activeMapSource: $("activeMapSource"),
     activeMapMeta: $("activeMapMeta"),
     serverDot: $("serverDot"),
     sysChip: $("sysChip"),
     sysCores: $("sysCores"),
+    accelTag: $("accelTag"),
     capDepth: $("capDepth"),
     capRust: $("capRust"),
     solveTime: $("solveTime"),
@@ -155,15 +202,55 @@
     statusBadgeText: $("statusBadgeText"),
     statusBadgeConf: $("statusBadgeConf"),
 
-    // Scope & clues
+    // Workflow mode
+    modeAutoBtn: $("modeAutoBtn"),
+    modeManualBtn: $("modeManualBtn"),
+    modeDesc: $("modeDesc"),
+
+    // Storage tiers (Auto)
+    tierGroup: $("tierGroup"),
+    tierMeta: $("tierMeta"),
+    tierDesc: $("tierDesc"),
+
+    // Clues & engine (shared)
+    secEngineTitle: $("secEngineTitle"),
+    engineMeta: $("engineMeta"),
+    regionHintInput: $("regionHintInput"),
+    drivingSideGroup: $("drivingSideGroup"),
+    accelNote: $("accelNote"),
+
+    // Auto Discovery action + stream
+    autoLocateBtn: $("autoLocateBtn"),
+    autoLocateLabel: $("autoLocateLabel"),
+    autoCancelBtn: $("autoCancelBtn"),
+    autoNotice: $("autoNotice"),
+    autoStreamPanel: $("autoStreamPanel"),
+    autoStreamDetails: $("autoStreamDetails"),
+    autoStreamState: $("autoStreamState"),
+    autoElapsed: $("autoElapsed"),
+    autoPipeline: $("autoPipeline"),
+    autoStageMsg: $("autoStageMsg"),
+    autoVoStats: $("autoVoStats"),
+    autoGeoBlock: $("autoGeoBlock"),
+    autoGeoMeta: $("autoGeoMeta"),
+    autoGeoList: $("autoGeoList"),
+    autoRegionBlock: $("autoRegionBlock"),
+    autoRegionMeta: $("autoRegionMeta"),
+    autoRegionFeed: $("autoRegionFeed"),
+    autoStorageLine: $("autoStorageLine"),
+    autoStorageText: $("autoStorageText"),
+    autoStorageBar: $("autoStorageBar"),
+    autoVerdict: $("autoVerdict"),
+
+    // Scope & clues (Manual)
     clueStatus: $("clueStatus"),
     clueForm: $("clueForm"),
     clueInput: $("clueInput"),
     clueSearchBtn: $("clueSearchBtn"),
     pickOnMapBtn: $("pickOnMapBtn"),
-    drivingSideGroup: $("drivingSideGroup"),
     radiusSlider: $("radiusSlider"),
-    radiusValue: $("radiusValue"),
+    radiusInput: $("radiusInput"),
+    radiusNote: $("radiusNote"),
     clueEmpty: $("clueEmpty"),
     cityOptionGroup: $("cityOptionGroup"),
     cityOption: $("cityOption"),
@@ -192,28 +279,24 @@
     paneVideo: $("paneVideo"),
     paneBenchmark: $("paneBenchmark"),
 
-    // Video
+    // Video (shared input + engine)
+    videoFileState: $("videoFileState"),
     videoDropzone: $("videoDropzone"),
     videoFileInput: $("videoFileInput"),
     dropzoneTitle: $("dropzoneTitle"),
     dropzoneMeta: $("dropzoneMeta"),
     videoClearBtn: $("videoClearBtn"),
-    privacyRow: $("privacyRow"),
-    privacyToggle: $("privacyToggle"),
-    privacyState: $("privacyState"),
-    privacyWarn: $("privacyWarn"),
     inferenceModeSelect: $("inferenceModeSelect"),
     speedEstimatorSelect: $("speedEstimatorSelect"),
     fovSelect: $("fovSelect"),
     maxDurationSelect: $("maxDurationSelect"),
-    depthNote: $("depthNote"),
     runVideoBtn: $("runVideoBtn"),
     runVideoLabel: $("runVideoLabel"),
     videoNotice: $("videoNotice"),
+    manualVideoNotice: $("manualVideoNotice"),
     videoPreview: $("videoPreview"),
     syncedVideo: $("syncedVideo"),
     videoTimestamp: $("videoTimestamp"),
-    videoPrivacyStamp: $("videoPrivacyStamp"),
     videoMeta: $("videoMeta"),
     refClips: $("refClips"),
     refClipCount: $("refClipCount"),
@@ -355,11 +438,30 @@
     shards: [],
     storage: null,
     depthReady: false,
+    neuralReady: null,
     rustReady: false,
     fovPopulated: false,
     statusRetryTimer: null,
 
+    // Workflow
+    workflow: "auto", // "auto" | "manual"
+    storageTier: "balanced",
+    tiers: [],
+    auto: {
+      running: false,
+      jobId: null,
+      ctrl: null,
+      t0: 0,
+      timer: null,
+      cancelRequested: false,
+      regions: new Map(),
+      currentId: null,
+      searched: 0,
+      total: 0,
+    },
+
     // Scope
+    radiusKm: DEFAULT_RADIUS_KM,
     drivingSide: "auto",
     benchMode: "offline",
     clue: { timer: null, ctrl: null, seq: 0, last: null },
@@ -622,6 +724,21 @@
 
     dom.runVideoBtn.disabled = busy || !S.file || !hasMap;
     dom.runVideoBtn.title = !hasMap ? "Load a map first" : !S.file ? "Select a video clip first" : "";
+
+    // Auto Discovery needs only a clip — never an active map.
+    const autoRunning = S.auto.running;
+    dom.autoLocateBtn.disabled = busy || !S.file;
+    dom.autoLocateBtn.title = !S.file
+      ? "Select a driving clip first"
+      : busy && !autoRunning
+      ? "Another job is running"
+      : "Discover the covering region worldwide and locate the clip";
+    dom.autoCancelBtn.classList.toggle("hidden", !autoRunning);
+    dom.autoCancelBtn.disabled = !autoRunning || S.auto.cancelRequested;
+    dom.tierGroup.querySelectorAll(".tier").forEach((b) => {
+      b.disabled = autoRunning;
+    });
+
     dom.runBenchBtn.disabled = busy || !hasMap;
     dom.runBenchBtn.title = hasMap ? "" : "Load a map first";
     dom.pruneBtn.disabled = busy;
@@ -762,6 +879,33 @@
       .filter(Boolean)
       .join("\n");
     dom.sysCores.textContent = isNum(sys.cores) ? `${sys.cores} cores` : "— cores";
+    applyAccelerator(st);
+  }
+
+  // Topbar VO accelerator tag: NEURAL VO · CUDA | NEURAL VO · MPS | GROUND PLANE · CPU
+  function applyAccelerator(st) {
+    const sys = st.system || {};
+    const neural = typeof st.neural_vo_ready === "boolean" ? st.neural_vo_ready : Boolean(sys.neural_vo_ready);
+    let text = "GROUND PLANE · CPU";
+    let gpu = false;
+    if (neural && sys.cuda_ready) {
+      text = "NEURAL VO · CUDA";
+      gpu = true;
+    } else if (neural && sys.mps_ready) {
+      text = "NEURAL VO · MPS";
+      gpu = true;
+    }
+    dom.accelTag.textContent = text;
+    dom.accelTag.classList.toggle("a-gpu", gpu);
+    dom.accelTag.classList.toggle("a-cpu", !gpu);
+    dom.accelTag.title = [
+      `Visual odometry: ${gpu ? "Neural Metric VO (RAFT + metric depth)" : "Ground Plane fallback on CPU"}`,
+      `CUDA ${sys.cuda_ready ? "ready" : "not available"} · MPS ${sys.mps_ready ? "ready" : "not available"}`,
+      sys.gpu ? `GPU  ${sys.gpu}` : null,
+      `Metric depth ${st.depth_gpu_ready ? "ready" : "unavailable"} · StreetCLIP geo-prior ${st.geo_prior_ready ? "ready" : "unavailable"}`,
+    ]
+      .filter(Boolean)
+      .join("\n");
   }
 
   function setCap(el, on, name, onText, offText) {
@@ -772,6 +916,7 @@
 
   function applyCapabilities(st) {
     S.depthReady = Boolean(st.depth_gpu_ready);
+    S.neuralReady = typeof st.neural_vo_ready === "boolean" ? st.neural_vo_ready : null;
     S.rustReady = Boolean(st.rust_compiler_ready);
     setCap(dom.capDepth, S.depthReady, "DEPTH", "READY", "N/A");
     setCap(dom.capRust, S.rustReady, "COMPILER", "READY", "MISSING");
@@ -782,7 +927,9 @@
     }
     applyModeOptions(st.inference_modes);
     applyEstimatorOptions(st.speed_estimators);
-    dom.depthNote.classList.toggle("hidden", S.depthReady);
+    applyStorageTiers(st.storage_tiers);
+    // Only surface the accelerator note when the host explicitly reports no neural VO.
+    dom.accelNote.classList.toggle("hidden", S.neuralReady !== false);
   }
 
   function populateFov(presets) {
@@ -821,14 +968,110 @@
   function applyEstimatorOptions(list) {
     const avail = Array.isArray(list) && list.length ? list : Object.keys(ESTIMATOR_LABEL);
     [...dom.speedEstimatorSelect.options].forEach((o) => {
-      const needsGpu = o.value !== "ground_plane";
-      const ok = avail.includes(o.value) && (!needsGpu || S.depthReady);
+      // Neural VO stays selectable on CPU hosts: the backend falls back to Ground Plane.
+      const needsDepthGpu = o.value === "fused" || o.value === "depth";
+      const ok = avail.includes(o.value) && (!needsDepthGpu || S.depthReady);
       o.disabled = !ok;
-      o.textContent = (ESTIMATOR_LABEL[o.value] || o.value) + (needsGpu && !S.depthReady ? " — GPU required" : "");
+      o.textContent = (ESTIMATOR_LABEL[o.value] || o.value) + (needsDepthGpu && !S.depthReady ? " — GPU required" : "");
     });
     if (dom.speedEstimatorSelect.selectedOptions[0]?.disabled) {
-      dom.speedEstimatorSelect.value = "ground_plane";
+      const neuralOpt = [...dom.speedEstimatorSelect.options].find((o) => o.value === "neural" && !o.disabled);
+      dom.speedEstimatorSelect.value = neuralOpt ? "neural" : "ground_plane";
     }
+  }
+
+  // ------------------------------------------------------------------------
+  // Storage budget tiers (Auto Discovery)
+  // ------------------------------------------------------------------------
+  function tierButtons() {
+    return [...dom.tierGroup.querySelectorAll(".tier")];
+  }
+
+  function setStorageTier(id, persist = true) {
+    const known = tierButtons().some((b) => b.dataset.tier === id);
+    const tier = known ? id : "balanced";
+    S.storageTier = tier;
+    tierButtons().forEach((b) => {
+      const on = b.dataset.tier === tier;
+      b.setAttribute("aria-checked", String(on));
+      b.tabIndex = on ? 0 : -1;
+    });
+    dom.tierMeta.textContent = tier.toUpperCase();
+    const cfg = S.tiers.find((t) => t && t.id === tier);
+    dom.tierDesc.textContent = (cfg && cfg.description) || TIER_FALLBACK[tier] || "";
+    if (persist) {
+      try {
+        localStorage.setItem(TIER_PREF_KEY, tier);
+      } catch {
+        /* storage unavailable */
+      }
+    }
+  }
+
+  function applyStorageTiers(list) {
+    if (!Array.isArray(list) || !list.length) return;
+    S.tiers = list.filter((t) => t && typeof t.id === "string");
+    S.tiers.forEach((t) => {
+      const btn = tierButtons().find((b) => b.dataset.tier === t.id);
+      if (!btn) return;
+      const gb = Number(t.max_cache_mb) / 1024;
+      const w = Math.max(1, Number(t.workers) || 1);
+      const cap = btn.querySelector('[data-role="cap"]');
+      const sub = btn.querySelector('[data-role="sub"]');
+      if (cap && isNum(t.max_cache_mb)) cap.textContent = `≤ ${gb >= 10 ? gb.toFixed(0) : +gb.toFixed(1)} GB`;
+      if (sub) {
+        // Card is ~75px wide at the narrowest rail: keep this to ≤ 13 characters.
+        sub.textContent = t.evict_on_miss ? "1w · evict" : `${w} worker${w === 1 ? "" : "s"}`;
+      }
+      btn.title = [
+        t.label || t.id,
+        t.description || "",
+        `Up to ${fmtInt(t.max_regions)} regions · raw PBF ≤ ${fmtInt(t.max_pbf_mb)} MB · cache ≤ ${fmtInt(t.max_cache_mb)} MB`,
+      ]
+        .filter(Boolean)
+        .join("\n");
+    });
+    setStorageTier(S.storageTier, false);
+  }
+
+  // ------------------------------------------------------------------------
+  // Workflow mode (Auto Discovery | Manual Map)
+  // ------------------------------------------------------------------------
+  function idleAssessText() {
+    if (S.workflow === "auto") return "Drop a driving clip and run Auto-Locate Worldwide, or switch to Manual Map.";
+    return S.activeMap
+      ? "Run a video or a blind benchmark against the active map."
+      : "Load a map, then run a video or a blind benchmark.";
+  }
+
+  function setWorkflowMode(mode, opts = {}) {
+    const wf = mode === "manual" ? "manual" : "auto";
+    const changed = S.workflow !== wf;
+    S.workflow = wf;
+    dom.rail.classList.toggle("mode-auto", wf === "auto");
+    dom.rail.classList.toggle("mode-manual", wf === "manual");
+    [dom.modeAutoBtn, dom.modeManualBtn].forEach((b) => {
+      const on = b.dataset.wf === wf;
+      b.setAttribute("aria-selected", String(on));
+      b.tabIndex = on ? 0 : -1;
+    });
+    const meta = WORKFLOW[wf];
+    dom.workflowBadge.textContent = meta.badge;
+    dom.workflowBadge.classList.toggle("wf-manual", wf === "manual");
+    dom.modeDesc.textContent = meta.desc;
+    dom.secEngineTitle.textContent = meta.engineTitle;
+    dom.engineMeta.textContent = meta.engineMeta;
+    if (wf === "auto" && S.pickArmed) setPickArmed(false);
+    try {
+      localStorage.setItem(WORKFLOW_PREF_KEY, wf);
+    } catch {
+      /* storage unavailable */
+    }
+    renderActiveMapHeader();
+    if (!S.result) dom.assessText.textContent = idleAssessText();
+    if (changed) dom.rail.scrollTop = 0;
+    if (opts.focus) (wf === "auto" ? dom.modeAutoBtn : dom.modeManualBtn).focus();
+    syncActionStates();
   }
 
   function applyInventory(src) {
@@ -841,21 +1084,39 @@
     if (S.clue.last) renderClueResults(S.clue.last, false);
   }
 
+  function renderActiveMapHeader() {
+    const summary = S.activeMap;
+    dom.activeMapName.classList.remove("muted");
+    if (!summary) {
+      if (S.workflow === "auto") {
+        dom.activeMapName.textContent = "Auto-discover on run";
+        dom.activeMapName.classList.add("muted");
+        dom.activeMapName.title = "Auto Discovery selects, downloads and loads the covering region when a clip is run.";
+        dom.activeMapSource.textContent = "AUTO";
+        dom.activeMapMeta.textContent = "worldwide region search";
+      } else {
+        dom.activeMapName.textContent = "No map loaded";
+        dom.activeMapName.title = "";
+        dom.activeMapSource.textContent = "—";
+        dom.activeMapMeta.textContent = "resolve a clue to load a region";
+      }
+      return;
+    }
+    const kind = SOURCE_KIND_LABEL[summary.source_kind] || String(summary.source_kind || "MAP").toUpperCase();
+    dom.activeMapName.textContent = summary.name || summary.cache_key || "Unnamed map";
+    dom.activeMapName.title = `${summary.name || ""}\n${summary.cache_key || ""}`;
+    dom.activeMapSource.textContent = kind;
+    const parts = [`${fmtInt(summary.num_edges)} edges`, `${fmtFixed(summary.total_road_km, 0)} km road`];
+    if (summary.source_kind !== "pbf_shard" && isNum(summary.radius_km)) parts.push(`r ${fmtFixed(summary.radius_km, 1)} km`);
+    dom.activeMapMeta.textContent = parts.join(" · ");
+  }
+
   function setActiveMap(summary) {
     S.activeMap = summary || null;
+    renderActiveMapHeader();
     if (!summary) {
-      dom.activeMapName.textContent = "No map loaded";
-      dom.activeMapSource.textContent = "—";
-      dom.activeMapMeta.textContent = "resolve a clue to load a region";
       dom.roundaboutAvail.textContent = "—";
     } else {
-      const kind = SOURCE_KIND_LABEL[summary.source_kind] || String(summary.source_kind || "MAP").toUpperCase();
-      dom.activeMapName.textContent = summary.name || summary.cache_key || "Unnamed map";
-      dom.activeMapName.title = `${summary.name || ""}\n${summary.cache_key || ""}`;
-      dom.activeMapSource.textContent = kind;
-      const parts = [`${fmtInt(summary.num_edges)} edges`, `${fmtFixed(summary.total_road_km, 0)} km road`];
-      if (summary.source_kind !== "pbf_shard" && isNum(summary.radius_km)) parts.push(`r ${fmtFixed(summary.radius_km, 1)} km`);
-      dom.activeMapMeta.textContent = parts.join(" · ");
       const rb = Number(summary.roundabout_edges) || 0;
       dom.roundaboutAvail.textContent = rb > 0 ? `${fmtInt(rb)} RB edges` : "none on map";
     }
@@ -886,7 +1147,7 @@
       mode: "cached",
       name: m.name || m.cache_key,
       meta: `r ${fmtFixed(m.radius_km, 1)} km · ${fmtMB(m.size_mb)} MB`,
-      radius: clamp(Number(m.radius_km) || 3, 0.5, 20),
+      radius: Math.max(MIN_RADIUS_KM, Number(m.radius_km) || DEFAULT_RADIUS_KM),
       title: `${m.name || m.cache_key}\n${fmtInt(m.num_edges)} edges · r ${fmtFixed(m.radius_km, 1)} km · ${fmtMB(m.size_mb)} MB`,
     }));
     return [...shards, ...maps];
@@ -982,7 +1243,35 @@
   // ------------------------------------------------------------------------
   // Geographic clues
   // ------------------------------------------------------------------------
-  const currentRadius = () => Number(dom.radiusSlider.value) || 3;
+  // City radius is UNCAPPED: the slider covers 1–50 km, the numeric field accepts any value ≥ 0.5 km.
+  const currentRadius = () => S.radiusKm;
+  const radiusParam = (r = currentRadius()) => String(+Number(r).toFixed(2));
+
+  function parseRadius(raw) {
+    const v = Number(String(raw ?? "").trim().replace(",", "."));
+    return Number.isFinite(v) && v >= MIN_RADIUS_KM ? v : null;
+  }
+
+  // source: "slider" | "input" | "set"
+  function setRadius(km, source = "set") {
+    S.radiusKm = km;
+    if (source !== "slider") {
+      const smax = Number(dom.radiusSlider.max) || 50;
+      const smin = Number(dom.radiusSlider.min) || 1;
+      dom.radiusSlider.value = String(clamp(km, smin, smax));
+    }
+    if (source !== "input") dom.radiusInput.value = km.toFixed(1);
+    dom.radiusInput.classList.remove("invalid");
+    dom.radiusNote.classList.toggle("hidden", !(km > LARGE_RADIUS_KM));
+    renderPick();
+  }
+
+  function scheduleRadiusResearch() {
+    if (S.clue.last && S.clue.last.city_option && dom.clueInput.value.trim()) {
+      clearTimeout(S.clue.timer);
+      S.clue.timer = setTimeout(() => runClueSearch(dom.clueInput.value, { explicit: false, fly: false }), 200);
+    }
+  }
 
   function setClueStatus(text) {
     dom.clueStatus.textContent = text;
@@ -1028,7 +1317,7 @@
     const params = new URLSearchParams({
       q: query,
       driving_side: S.drivingSide,
-      radius_km: currentRadius().toFixed(1),
+      radius_km: radiusParam(),
     });
     try {
       const data = await api(`/api/clues/search?${params.toString()}`, { signal: ctrl.signal });
@@ -1073,7 +1362,7 @@
         `<span class="opt-name" title="${escapeHtml(city.display_name)}">${escapeHtml(city.display_name)}</span>` +
         `<button type="button" class="btn btn-sm opt-action" data-load="city">${svgIcon("i-download")}<span>Load City</span></button>` +
         `<span class="opt-sub mono">${fmtFixed(city.lat, 5)}, ${fmtFixed(city.lon, 5)} · r ${fmtFixed(city.radius_km, 1)} km</span>` +
-        `<span class="opt-foot mono"><span class="opt-size">~${fmtMB(city.est_download_mb)} MB</span><span>instant Overpass fetch</span></span>`;
+        `<span class="opt-foot mono"><span class="opt-size">~${fmtMB(city.est_download_mb)} MB</span><span>${city.radius_km > 25 ? "Geofabrik Rust slice" : "instant Overpass fetch"}</span></span>`;
       const btn = el.querySelector("button");
       btn.addEventListener("click", () =>
         loadMap(
@@ -1167,24 +1456,30 @@
     if (S.busy.kind) return;
     const label = String(meta.label || payload.query);
     const noticeEl = meta.noticeEl || dom.clueNotice;
+    const r = Math.max(MIN_RADIUS_KM, Number(payload.radius_km) || currentRadius());
+    const largeCity = meta.kind === "city" && r > LARGE_RADIUS_KM;
     const text =
       meta.kind === "compile"
         ? `DOWNLOADING + COMPILING SHARD · ${label}`
+        : largeCity
+        ? `SLICING GEOFABRIK EXTRACT · ${label} · r ${fmtFixed(r, 1)} km`
         : meta.kind === "city"
-        ? `FETCHING OVERPASS EXTRACT · ${label}`
+        ? `FETCHING OVERPASS EXTRACT · ${label} · r ${fmtFixed(r, 1)} km`
         : `LOADING · ${label}`;
     setBusy("map", text.toUpperCase(), meta.btn);
     showNotice(
       noticeEl,
       meta.kind === "compile"
         ? "Downloading the Geofabrik extract and compiling a compact shard. The raw PBF is deleted after compilation. This can take several minutes; elapsed time is shown on the map."
+        : largeCity
+        ? `Large radius (${fmtFixed(r, 1)} km): slicing directly from Geofabrik via the native Rust compiler. This can take several minutes.`
         : "",
       "info"
     );
     try {
       const data = await postJson("/api/map/load", {
         query: payload.query,
-        radius_km: clamp(Number(payload.radius_km) || currentRadius(), 0.5, 20),
+        radius_km: Number(radiusParam(Math.max(MIN_RADIUS_KM, Number(payload.radius_km) || currentRadius()))),
         mode: payload.mode,
         force_refresh: false,
       });
@@ -1325,7 +1620,7 @@
     runClueSearch(dom.clueInput.value, { explicit: true });
     showNotice(
       dom.videoNotice,
-      `Reference clip ${c.video_file || c.drive_id}: clue, driving side, FOV and duration set. Load a map covering it, then press Run (or select this file as input).`,
+      `Reference clip ${c.video_file || c.drive_id}: clue, driving side, FOV and duration set. Press Run to solve it (the covering map loads automatically).`,
       "info"
     );
   }
@@ -1335,15 +1630,12 @@
     const id = c && c.drive_id ? String(c.drive_id) : "";
     if (!id) return;
     applyClipParams(c);
-    const privacy = dom.privacyToggle.checked;
     const body = {
       drive_id: id,
-      privacy_blur: privacy,
-      blur_ksize: 35,
       fov_preset: dom.fovSelect.value || "auto",
       max_duration_sec: Number(dom.maxDurationSelect.value) || 180,
       inference_mode: dom.inferenceModeSelect.value || "offline",
-      speed_estimator: dom.speedEstimatorSelect.value || "ground_plane",
+      speed_estimator: dom.speedEstimatorSelect.value || "neural",
       driving_side_clue: S.drivingSide,
       auto_load_map: true,
     };
@@ -1352,13 +1644,11 @@
     teardownVideo();
     dom.videoScorecard.classList.add("hidden");
     const targetRegion = c.region || (S.activeMap && S.activeMap.name) || "clip region";
-    setBusy("sample", `REFERENCE ${shortDriveId(id)} · ${privacy ? "BLURRING · " : ""}VO · MATCHING`, btn);
+    setBusy("sample", `REFERENCE ${shortDriveId(id)} · VO · MATCHING`, btn);
     showNotice(
       dom.videoNotice,
-      privacy
-        ? `Running ${id} (${targetRegion}) — auto-loading map if needed; frames blurred (35×35) before optical flow.`
-        : `Running ${id} (${targetRegion}) — privacy blur is OFF; the unblurred clip will be served back for preview.`,
-      privacy ? "info" : "warn"
+      `Running ${id} (${targetRegion}) — the covering map is loaded automatically if the active map does not include it.`,
+      "info"
     );
     try {
       const res = await postJson("/api/benchmarks/run-sample", body);
@@ -1368,7 +1658,7 @@
       showNotice(
         dom.videoNotice,
         res.auto_loaded_map ? `Auto-loaded ${res.map_summary?.name || targetRegion} map to cover ${id}.` : "",
-        res.auto_loaded_map ? "info" : "info"
+        "info"
       );
       ingestResult(res, "sample");
       refreshStatus();
@@ -1394,6 +1684,7 @@
     dom.dropzoneTitle.textContent = file.name;
     dom.dropzoneTitle.title = file.name;
     dom.dropzoneMeta.textContent = `${fmtBytes(file.size)} · ready`;
+    dom.videoFileState.textContent = "READY";
     dom.videoClearBtn.classList.remove("hidden");
     showNotice(dom.videoNotice, "");
     syncActionStates();
@@ -1406,67 +1697,56 @@
     dom.dropzoneTitle.textContent = "Drop a driving clip or click to browse";
     dom.dropzoneTitle.title = "";
     dom.dropzoneMeta.textContent = ".MP4 · .MOV · .WEBM · .MKV";
+    dom.videoFileState.textContent = "NO CLIP";
     dom.videoClearBtn.classList.add("hidden");
     syncActionStates();
   }
 
-  function syncPrivacyUi() {
-    const on = dom.privacyToggle.checked;
-    dom.privacyRow.classList.toggle("off", !on);
-    dom.privacyState.textContent = on ? "FAIL-CLOSED" : "OFF";
-    dom.privacyWarn.classList.toggle("hidden", on);
+  function appendVideoFields(fd) {
+    fd.append("video", S.file, S.file.name);
+    fd.append("fov_preset", dom.fovSelect.value || "auto");
+    fd.append("max_duration_sec", dom.maxDurationSelect.value || "180");
+    fd.append("inference_mode", dom.inferenceModeSelect.value || "offline");
+    fd.append("speed_estimator", dom.speedEstimatorSelect.value || "neural");
+    fd.append("driving_side_clue", S.drivingSide);
+    return fd;
   }
 
   async function runVideo() {
     if (S.busy.kind) return;
     if (!S.file) {
-      showNotice(dom.videoNotice, "Select a video clip first.", "error");
+      showNotice(dom.manualVideoNotice, "Select a video clip first.", "error");
       return;
     }
     if (!S.activeMap) {
-      showNotice(dom.videoNotice, "Load a map first — the clip is matched against the active road graph.", "error");
+      showNotice(dom.manualVideoNotice, "Load a map first — the clip is matched against the active road graph.", "error");
       return;
     }
-    const privacy = dom.privacyToggle.checked;
-    const fd = new FormData();
-    fd.append("video", S.file, S.file.name);
-    fd.append("privacy_blur", privacy ? "true" : "false");
-    fd.append("blur_ksize", "35");
-    fd.append("fov_preset", dom.fovSelect.value || "auto");
-    fd.append("max_duration_sec", dom.maxDurationSelect.value || "180");
-    fd.append("inference_mode", dom.inferenceModeSelect.value || "offline");
-    fd.append("speed_estimator", dom.speedEstimatorSelect.value || "ground_plane");
-    fd.append("driving_side_clue", S.drivingSide);
+    const fd = appendVideoFields(new FormData());
 
     pause();
     teardownVideo();
     dom.videoScorecard.classList.add("hidden");
     setBusy("video", "UPLOADING 0%", dom.runVideoBtn);
     dom.runVideoLabel.textContent = "Uploading";
-    showNotice(
-      dom.videoNotice,
-      privacy
-        ? "Frames are blurred (35×35) before optical flow; the raw upload is deleted immediately after extraction."
-        : "Privacy blur is OFF — the unblurred clip will be served back for preview.",
-      privacy ? "info" : "warn"
-    );
+    showNotice(dom.manualVideoNotice, "");
     try {
       const res = await uploadForm("/api/locate-video", fd, (frac, done) => {
         if (done) {
-          setBusyText(privacy ? "BLURRING · VISUAL ODOMETRY · MATCHING" : "VISUAL ODOMETRY · MATCHING");
+          setBusyText("VISUAL ODOMETRY · MATCHING");
           dom.runVideoLabel.textContent = "Processing";
         } else {
           setBusyText(`UPLOADING ${Math.round(frac * 100)}%`);
         }
       });
-      showNotice(dom.videoNotice, "");
+      showNotice(dom.manualVideoNotice, "");
       ingestResult(res, "video");
       refreshStatus();
     } catch (err) {
-      showNotice(dom.videoNotice, err.message, "error");
+      showNotice(dom.manualVideoNotice, err.message, "error");
     } finally {
       clearBusy();
-      dom.runVideoLabel.textContent = "Locate Video";
+      dom.runVideoLabel.textContent = "Locate Video on Active Map";
     }
   }
 
@@ -1482,18 +1762,12 @@
     dom.syncedVideo.playbackRate = clamp(S.speed, 0.25, 16);
     dom.videoTimestamp.textContent = fmtClock(0);
 
-    const privacy = Boolean(res.privacy_blur);
-    const rawDeleted = Boolean(res.raw_deleted);
-    dom.videoPrivacyStamp.textContent = privacy
-      ? `PRIVACY BLURRED${rawDeleted ? " · RAW DELETED" : ""}`
-      : `UNBLURRED PREVIEW${rawDeleted ? " · RAW DELETED" : ""}`;
-    dom.videoPrivacyStamp.classList.toggle("unblurred", !privacy);
-    dom.videoPrivacyStamp.classList.remove("hidden");
-
     const vm = res.vo_meta || {};
     const v2 = res.vo_v2 || {};
+    const ad = res.auto_discovery || null;
     const parts = [
       res.filename || null,
+      ad && ad.selected_region_name ? String(ad.selected_region_name) : null,
       isNum(vm.width) && isNum(vm.height) ? `${vm.width}×${vm.height}` : null,
       isNum(vm.sample_fps) ? `${fmtFixed(vm.sample_fps, 1)} fps` : null,
       isNum(vm.hfov_deg) ? `FOV ${fmtFixed(vm.hfov_deg, 0)}°` : null,
@@ -1505,7 +1779,6 @@
       vm.roundabout_detected ? `RB ${vm.roundabout_spin || ""}`.trim() : null,
       vm.tunnel_detected ? "TUNNEL" : null,
       isNum(vm.stopped_pct) ? `${fmtFixed(vm.stopped_pct, 0)}% stopped` : null,
-      privacy && isNum(res.blur_ksize) ? `blur ${res.blur_ksize}×${res.blur_ksize}` : null,
     ].filter(Boolean);
     dom.videoMeta.textContent = parts.join(" · ") || "Synchronised preview";
     dom.videoMeta.title = dom.videoMeta.textContent;
@@ -1524,7 +1797,642 @@
       v.load();
     }
     dom.videoPreview.classList.add("hidden");
-    dom.videoPrivacyStamp.classList.add("hidden");
+  }
+
+  // ------------------------------------------------------------------------
+  // Auto Discovery — POST /api/auto-locate (text/event-stream over fetch)
+  // ------------------------------------------------------------------------
+
+  // Incremental SSE reader. Handles chunk boundaries anywhere (mid-line, mid-UTF-8
+  // sequence, CRLF split across chunks), `: heartbeat` comments and multi-line data.
+  async function readSse(body, onEvent) {
+    const reader = body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buf = "";
+    let data = [];
+
+    const dispatch = () => {
+      if (!data.length) return;
+      const raw = data.join("\n");
+      data = [];
+      let ev;
+      try {
+        ev = JSON.parse(raw);
+      } catch {
+        console.warn("[auto] malformed SSE payload:", raw.slice(0, 200));
+        return;
+      }
+      if (!ev || typeof ev !== "object") return;
+      try {
+        onEvent(ev);
+      } catch (err) {
+        console.error("[auto] event handler failed", ev.type, err);
+      }
+    };
+
+    const consume = (line) => {
+      if (line.endsWith("\r")) line = line.slice(0, -1);
+      if (line === "") {
+        dispatch();
+        return;
+      }
+      if (line.charCodeAt(0) === 58) return; // ":" comment, e.g. ": heartbeat"
+      const i = line.indexOf(":");
+      const field = i < 0 ? line : line.slice(0, i);
+      let value = i < 0 ? "" : line.slice(i + 1);
+      if (value.charCodeAt(0) === 32) value = value.slice(1);
+      if (field === "data") data.push(value);
+    };
+
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let nl = buf.indexOf("\n");
+        while (nl >= 0) {
+          consume(buf.slice(0, nl));
+          buf = buf.slice(nl + 1);
+          nl = buf.indexOf("\n");
+        }
+      }
+      buf += decoder.decode();
+      if (buf) consume(buf);
+      dispatch();
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        /* already released */
+      }
+    }
+  }
+
+  function setStreamState(text, cls) {
+    dom.autoStreamState.textContent = text;
+    dom.autoStreamState.className = `stream-state mono${cls ? ` ${cls}` : ""}`;
+  }
+
+  function setAutoMsg(text) {
+    dom.autoStageMsg.textContent = text || "—";
+  }
+
+  function pipeEl(stage) {
+    return dom.autoPipeline.querySelector(`.pipe-step[data-stage="${stage}"]`);
+  }
+
+  function setPipe(stage, state) {
+    const el = pipeEl(stage);
+    if (!el) return;
+    el.classList.remove("is-active", "is-done", "is-error", "is-warn");
+    if (state) el.classList.add(`is-${state}`);
+  }
+
+  // Activate `stage`; every earlier stage that is not already resolved becomes done.
+  function pipeActivate(stage) {
+    const idx = PIPE_STAGES.indexOf(stage);
+    PIPE_STAGES.forEach((s, i) => {
+      const el = pipeEl(s);
+      if (!el) return;
+      if (i < idx && !el.classList.contains("is-done") && !el.classList.contains("is-warn")) setPipe(s, "done");
+    });
+    if (!pipeEl(stage)?.classList.contains("is-active")) setPipe(stage, "active");
+  }
+
+  function pipeFailActive(state) {
+    let marked = false;
+    PIPE_STAGES.forEach((s) => {
+      const el = pipeEl(s);
+      if (el && el.classList.contains("is-active")) {
+        setPipe(s, state);
+        marked = true;
+      }
+    });
+    if (!marked) setPipe("verdict", state);
+  }
+
+  function renderVerdict(kind, title, meta) {
+    dom.autoVerdict.className = `stream-verdict v-${kind}`;
+    dom.autoVerdict.innerHTML =
+      `<span class="sv-title">${escapeHtml(title)}</span>` + (meta ? `<span class="sv-meta mono">${escapeHtml(meta)}</span>` : "");
+  }
+
+  function fmtSecs(ms) {
+    return isNum(ms) ? `${(Number(ms) / 1000).toFixed(1)} s` : "—";
+  }
+
+  function autoTick() {
+    dom.autoElapsed.textContent = fmtElapsed(performance.now() - S.auto.t0);
+  }
+
+  function autoBegin() {
+    clearInterval(S.auto.timer);
+    S.auto = {
+      running: true,
+      jobId: null,
+      ctrl: null,
+      t0: performance.now(),
+      timer: setInterval(autoTick, 500),
+      cancelRequested: false,
+      regions: new Map(),
+      currentId: null,
+      searched: 0,
+      total: 0,
+    };
+    dom.autoStreamPanel.classList.remove("hidden");
+    try { dom.autoStreamPanel.scrollIntoView({ behavior: "smooth", block: "nearest" }); } catch {}
+    dom.autoStreamDetails.open = true;
+    PIPE_STAGES.forEach((s) => setPipe(s, null));
+    pipeActivate("vo");
+    setStreamState("UPLOADING", "s-run");
+    setAutoMsg(`Uploading ${S.file ? S.file.name : "clip"} (${S.file ? fmtBytes(S.file.size) : "—"}) · ${S.storageTier} tier`);
+    dom.autoElapsed.textContent = "00:00";
+    dom.autoVoStats.replaceChildren();
+    dom.autoVoStats.classList.add("hidden");
+    dom.autoGeoBlock.classList.add("hidden");
+    dom.autoGeoList.replaceChildren();
+    dom.autoGeoMeta.textContent = "—";
+    dom.autoRegionBlock.classList.add("hidden");
+    dom.autoRegionFeed.replaceChildren();
+    dom.autoRegionMeta.textContent = "0 / 0";
+    dom.autoStorageLine.classList.add("hidden");
+    dom.autoVerdict.classList.add("hidden");
+    dom.autoVerdict.replaceChildren();
+    syncActionStates();
+  }
+
+  function autoEnd() {
+    clearInterval(S.auto.timer);
+    if (S.auto.t0) autoTick();
+    S.auto.timer = null;
+    S.auto.running = false;
+    S.auto.ctrl = null;
+    PIPE_STAGES.forEach((s) => {
+      if (pipeEl(s)?.classList.contains("is-active")) setPipe(s, "warn");
+    });
+    // Drop the "in progress" highlight; the selected region (if any) keeps its marker.
+    const cur = S.auto.currentId ? S.auto.regions.get(S.auto.currentId) : null;
+    S.auto.currentId = null;
+    if (cur) renderRegionRow(cur);
+    syncActionStates();
+  }
+
+  function autoFail(message) {
+    pipeFailActive("error");
+    setStreamState("ERROR", "s-err");
+    renderVerdict("error", "Discovery failed", message);
+    dom.autoVerdict.classList.remove("hidden");
+    setAutoMsg(message);
+    showNotice(dom.autoNotice, `Auto Discovery failed: ${message}`, "error");
+  }
+
+  function autoCancelled(message, searched) {
+    pipeFailActive("warn");
+    setStreamState("CANCELLED", "s-warn");
+    const n = isNum(searched) ? Number(searched) : S.auto.searched;
+    renderVerdict("cancel", "Discovery cancelled", `${n} region${n === 1 ? "" : "s"} searched before cancellation`);
+    dom.autoVerdict.classList.remove("hidden");
+    setAutoMsg(message || "Cancelled by user.");
+    showNotice(dom.autoNotice, message || "Auto Discovery cancelled.", "warn");
+  }
+
+  // ----- Region feed ------------------------------------------------------
+  function regionRow(id, seed = {}) {
+    let r = S.auto.regions.get(id);
+    if (!r) {
+      const el = document.createElement("li");
+      el.className = "rf-row";
+      r = {
+        id,
+        kind: seed.kind || "region",
+        name: seed.name || id,
+        country: seed.country || "",
+        prior: isNum(seed.prior) ? Number(seed.prior) : null,
+        idx: seed.idx || S.auto.regions.size + 1,
+        status: seed.status || "queued",
+        pct: 0,
+        detail: "",
+        result: null,
+        evicted: false,
+        freedMb: null,
+        selected: false,
+        el,
+      };
+      S.auto.regions.set(id, r);
+      dom.autoRegionFeed.appendChild(el);
+    }
+    return r;
+  }
+
+  function pillHtml(text, cls) {
+    return `<span class="pill ${cls}">${escapeHtml(text)}</span>`;
+  }
+
+  function regionPill(r) {
+    if (r.kind === "lru" || r.evicted) {
+      return pillHtml(`EVICTED · freed ${fmtMB(r.freedMb)} MB`, "p-evict");
+    }
+    switch (r.status) {
+      case "result": {
+        const res = r.result || {};
+        if (res.is_lock) return pillHtml(`PINPOINT LOCK ${fmtFixed(res.top_confidence_pct, 1)}%`, "p-lock");
+        const short = SHORT_STATUS[res.status_v2];
+        if (!short) return pillHtml("NO MATCH", "p-miss");
+        return pillHtml(`${short} ${fmtFixed(res.top_confidence_pct, 0)}%`, "p-best");
+      }
+      case "skipped":
+        return pillHtml("SKIPPED", "p-skip");
+      case "matching":
+        return pillHtml("MATCHING", "p-match");
+      case "compiling":
+        return pillHtml(r.pct > 0 && r.pct < 100 ? `COMPILING ${Math.round(r.pct)}%` : "COMPILING", "p-active");
+      case "downloading":
+        return pillHtml(`DOWNLOADING ${Math.round(r.pct || 0)}%`, "p-active");
+      case "cached":
+        return pillHtml("CACHED", "p-cached");
+      default:
+        return pillHtml("QUEUED", "p-queued");
+    }
+  }
+
+  function regionDetail(r) {
+    if (r.kind === "lru") return r.detail || "LRU cache prune";
+    const res = r.result;
+    if (r.status === "skipped") return escapeHtml((res && res.detail) || r.detail || "Shard preparation failed");
+    if (r.status === "result" && res) {
+      const streets = Array.isArray(res.streets) ? res.streets.filter(Boolean) : [];
+      const bits = [];
+      if (streets.length) bits.push(`<b>${escapeHtml(streets.slice(0, 3).join(" → "))}</b>`);
+      else bits.push(res.is_lock ? "<b>route locked</b>" : "no matching route");
+      bits.push(`p<sub>null</sub> ${fmtProb(res.p_null)}`);
+      if (isNum(res.matched_dist_m) && Number(res.matched_dist_m) > 0) bits.push(fmtMeters(res.matched_dist_m));
+      bits.push(fmtSecs(res.elapsed_ms));
+      return bits.join(" · ");
+    }
+    if (r.detail) return escapeHtml(r.detail);
+    return r.status === "cached" ? "local shard cache" : escapeHtml(r.country && r.country !== r.name ? r.country : "waiting");
+  }
+
+  function renderRegionRow(r) {
+    const active = r.status === "downloading" || r.status === "compiling" || r.status === "matching";
+    const isLock = r.status === "result" && r.result && r.result.is_lock;
+    const dim = r.kind === "lru" || r.status === "skipped" || (r.status === "result" && !isLock && !SHORT_STATUS[r.result?.status_v2]);
+    const current = (r.id === S.auto.currentId || r.selected) && !isLock;
+    r.el.className = `rf-row${current ? " is-current" : ""}${isLock ? " is-lock" : ""}${dim && !r.selected ? " is-dim" : ""}`;
+    const pct = clamp(Number(r.pct) || 0, 0, 100);
+    r.el.innerHTML =
+      '<span class="rf-top">' +
+      `<span class="rf-idx mono">${r.kind === "lru" ? "—" : String(r.idx).padStart(2, "0")}</span>` +
+      `<span class="rf-name" title="${escapeHtml(r.country && r.country !== r.name ? `${r.name} · ${r.country}` : r.name)}">${escapeHtml(r.name)}</span>` +
+      `<span class="rf-prior mono" title="Visual prior">${r.prior !== null ? fmtPct(r.prior, 1) : ""}</span>` +
+      regionPill(r) +
+      "</span>" +
+      (active ? `<span class="rf-bar${r.status === "matching" ? " b-match" : ""}"><i style="width:${pct.toFixed(1)}%"></i></span>` : "") +
+      `<span class="rf-detail mono">${regionDetail(r)}</span>`;
+  }
+
+  function ensureRowVisible(el) {
+    const f = dom.autoRegionFeed;
+    const top = el.offsetTop;
+    const bottom = top + el.offsetHeight;
+    if (top < f.scrollTop) f.scrollTop = top;
+    else if (bottom > f.scrollTop + f.clientHeight) f.scrollTop = bottom - f.clientHeight;
+  }
+
+  function renderRegionMeta() {
+    const cur = S.auto.currentId ? S.auto.regions.get(S.auto.currentId) : null;
+    const pos = cur && cur.kind !== "lru" ? cur.idx : 0;
+    dom.autoRegionMeta.textContent = `${S.auto.searched} searched · ${pos} / ${S.auto.total || S.auto.regions.size}`;
+  }
+
+  function setCurrentRegion(id) {
+    const prev = S.auto.currentId ? S.auto.regions.get(S.auto.currentId) : null;
+    S.auto.currentId = id;
+    if (prev && prev.id !== id) renderRegionRow(prev);
+  }
+
+  function renderVoStats(ev) {
+    const cells = [
+      ["Duration", isNum(ev.duration_sec) ? `${fmtFixed(ev.duration_sec, 1)} s` : "—"],
+      ["Distance", fmtMeters(ev.total_dist_m)],
+      ["Maneuvers", fmtInt(ev.maneuver_count)],
+      ["Engine", String(ev.vo_engine || "—").replace(/_/g, " ").toUpperCase()],
+    ];
+    dom.autoVoStats.innerHTML = cells
+      .map(([k, v]) => `<div><dt>${escapeHtml(k)}</dt><dd title="${escapeHtml(v)}">${escapeHtml(v)}</dd></div>`)
+      .join("");
+    dom.autoVoStats.classList.remove("hidden");
+  }
+
+  function renderGeoPrior(ev) {
+    const list = Array.isArray(ev.top_countries) ? ev.top_countries.slice(0, GEO_TOP_N) : [];
+    const meta = [];
+    if (ev.available === false) meta.push("prior unavailable");
+    if (ev.device) meta.push(String(ev.device).toUpperCase());
+    if (isNum(ev.elapsed_ms)) meta.push(fmtMs(ev.elapsed_ms));
+    dom.autoGeoMeta.textContent = meta.join(" · ") || "—";
+    dom.autoGeoMeta.title = ev.model_id ? String(ev.model_id) : "";
+    if (!list.length) {
+      const li = document.createElement("li");
+      li.className = "hint hint-tight";
+      li.textContent = "No visual country prior; regions ranked by clues and catalog size.";
+      dom.autoGeoList.replaceChildren(li);
+    } else {
+      dom.autoGeoList.innerHTML = list
+        .map((c) => {
+          const p = clamp(Number(c.prob_pct) || 0, 0, 100);
+          const tag = c.driving_side === "LHT" ? '<span class="tag mono">LHT</span>' : "";
+          return (
+            '<li class="geo-row">' +
+            `<span class="geo-name" title="${escapeHtml(c.name || c.id)}${c.cached ? " · shard cached" : ""}">${escapeHtml(c.name || c.id)}${tag}</span>` +
+            `<span class="geo-track"><i style="width:${Math.max(p, 0.6).toFixed(1)}%"></i></span>` +
+            `<span class="geo-pct mono">${fmtFixed(p, 1)}%</span>` +
+            "</li>"
+          );
+        })
+        .join("");
+    }
+    dom.autoGeoBlock.classList.remove("hidden");
+  }
+
+  function renderAutoStorage(used, budget) {
+    if (!isNum(used)) return;
+    const b = Math.max(1, Number(budget) || 1);
+    const pct = clamp((Number(used) / b) * 100, 0, 100);
+    dom.autoStorageText.textContent = `${fmtMB(used)} / ${fmtInt(b)} MB · ${fmtFixed(pct, 0)}%`;
+    dom.autoStorageBar.style.width = `${pct.toFixed(2)}%`;
+    dom.autoStorageLine.classList.remove("hidden");
+  }
+
+  const isAutoStageForCurrent = (id) => !S.auto.currentId || S.auto.currentId === id;
+
+  // Returns true for terminal events (completed / cancelled / error).
+  function handleAutoEvent(ev) {
+    if (ev.job_id && !S.auto.jobId) S.auto.jobId = String(ev.job_id);
+    const type = String(ev.type || "");
+    switch (type) {
+      case "started": {
+        pipeActivate("vo");
+        setStreamState("RUNNING", "s-run");
+        const tier = ev.tier_config || {};
+        setAutoMsg(`Clip received · ${String(ev.storage_tier || S.storageTier).toUpperCase()} tier${isNum(tier.max_regions) ? ` · up to ${tier.max_regions} regions` : ""}`);
+        setBusyText("AUTO · 1/4 NEURAL VO");
+        return false;
+      }
+      case "vo_progress":
+        pipeActivate("vo");
+        setAutoMsg(ev.message || "Extracting motion telemetry…");
+        setBusyText("AUTO · 1/4 NEURAL VO");
+        return false;
+      case "vo_done":
+        setPipe("vo", "done");
+        renderVoStats(ev);
+        setAutoMsg(
+          `Motion recovered in ${fmtSecs(ev.elapsed_ms)}${ev.driving_side_hint ? ` · driving side ${ev.driving_side_hint}` : ""}`
+        );
+        return false;
+      case "geo_progress":
+        pipeActivate("geo");
+        setAutoMsg(ev.message || "Ranking countries from visual cues…");
+        setBusyText("AUTO · 2/4 VISUAL GEO-PRIOR");
+        return false;
+      case "geo_ranked": {
+        setPipe("geo", ev.available === false ? "warn" : "done");
+        renderGeoPrior(ev);
+        const ranked = Array.isArray(ev.ranked_regions) ? ev.ranked_regions : [];
+        S.auto.total = ranked.length;
+        ranked.forEach((reg, i) => {
+          const id = String(reg.region_id || reg.id || `r${i}`);
+          const r = regionRow(id, {
+            name: reg.name,
+            country: reg.country_name,
+            prior: reg.prob_pct,
+            idx: i + 1,
+            status: reg.cached ? "cached" : "queued",
+          });
+          renderRegionRow(r);
+        });
+        dom.autoRegionBlock.classList.remove("hidden");
+        renderRegionMeta();
+        if (ranked.length) {
+          pipeActivate("search");
+          setAutoMsg(`${ranked.length} candidate region${ranked.length === 1 ? "" : "s"} ranked · streaming search`);
+          setBusyText("AUTO · 3/4 REGIONAL SEARCH");
+        }
+        return false;
+      }
+      case "region_queued": {
+        pipeActivate("search");
+        dom.autoRegionBlock.classList.remove("hidden");
+        const id = String(ev.region_id);
+        const r = regionRow(id, { name: ev.name, country: ev.country_name, prior: ev.prob_pct, idx: ev.index });
+        if (isNum(ev.index)) r.idx = Number(ev.index);
+        if (isNum(ev.total)) S.auto.total = Number(ev.total);
+        if (isNum(ev.prob_pct)) r.prior = Number(ev.prob_pct);
+        if (ev.cached && r.status === "queued") r.status = "cached";
+        setCurrentRegion(id);
+        renderRegionRow(r);
+        ensureRowVisible(r.el);
+        renderRegionMeta();
+        setAutoMsg(`Searching ${r.name} (${r.idx}/${S.auto.total || "—"})`);
+        setBusyText(`AUTO · 3/4 ${String(r.name).toUpperCase()}`);
+        return false;
+      }
+      case "region_progress": {
+        const id = String(ev.region_id);
+        const r = regionRow(id, { name: ev.name });
+        const stage = String(ev.stage || "");
+        if (r.status !== "result" && r.status !== "skipped") {
+          r.status = stage === "cached" ? "cached" : ["downloading", "compiling", "matching"].includes(stage) ? stage : r.status;
+          r.pct = isNum(ev.pct) ? Number(ev.pct) : r.pct;
+          r.detail = ev.detail || "";
+        }
+        renderRegionRow(r);
+        if (isAutoStageForCurrent(id)) {
+          const label =
+            stage === "downloading" ? `DOWNLOADING ${Math.round(r.pct)}%` : stage === "compiling" ? "COMPILING" : stage === "matching" ? "MATCHING" : "CACHED";
+          setBusyText(`AUTO · 3/4 ${String(r.name).toUpperCase()} · ${label}`);
+          if (ev.detail) setAutoMsg(ev.detail);
+        }
+        return false;
+      }
+      case "region_result": {
+        const id = String(ev.region_id);
+        const r = regionRow(id, { name: ev.name, country: ev.country_name });
+        r.result = ev;
+        r.pct = 100;
+        if (isNum(ev.visual_prob_pct)) r.prior = Number(ev.visual_prob_pct);
+        if (ev.status_v2 === "SKIPPED") {
+          r.status = "skipped";
+        } else {
+          r.status = "result";
+          S.auto.searched += 1;
+        }
+        renderRegionRow(r);
+        renderRegionMeta();
+        if (ev.is_lock) {
+          pipeActivate("verdict");
+          setAutoMsg(`Pinpoint lock in ${r.name} · ${fmtPct(ev.top_confidence_pct)} · finalising`);
+          setBusyText("AUTO · 4/4 VERDICT");
+        }
+        return false;
+      }
+      case "region_evicted": {
+        const id = String(ev.region_id || "");
+        if (id === "lru_cache") {
+          const r = regionRow(`lru_${S.auto.regions.size}_${ev.ts_ms || Date.now()}`, { kind: "lru", name: ev.name || "LRU prune", status: "result" });
+          r.freedMb = ev.freed_mb;
+          r.detail = `LRU prune · cache now ${fmtMB(ev.storage_used_mb)} MB`;
+          renderRegionRow(r);
+          ensureRowVisible(r.el);
+        } else {
+          const r = regionRow(id, { name: ev.name });
+          r.evicted = true;
+          r.freedMb = ev.freed_mb;
+          renderRegionRow(r);
+        }
+        renderAutoStorage(ev.storage_used_mb, ev.storage_budget_mb);
+        return false;
+      }
+      case "completed":
+        onAutoCompleted(ev);
+        return true;
+      case "cancelled":
+        autoCancelled(ev.message, ev.regions_searched);
+        return true;
+      case "error":
+        autoFail(formatDetail(ev.detail) || "Unknown error");
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  function onAutoCompleted(ev) {
+    const res = ev.result && typeof ev.result === "object" ? ev.result : null;
+    const n = isNum(ev.regions_searched) ? Number(ev.regions_searched) : S.auto.searched;
+    const summaryMeta = `${n} region${n === 1 ? "" : "s"} searched · ${fmtSecs(ev.total_elapsed_ms)}`;
+    if (S.auto.total || S.auto.regions.size) setPipe("search", "done");
+    else setPipe("search", "warn");
+    dom.autoVerdict.classList.remove("hidden");
+
+    if (ev.map_summary) {
+      setActiveMap(ev.map_summary);
+    }
+
+    if (!res) {
+      setPipe("verdict", "error");
+      setStreamState("NO MATCH", "s-err");
+      renderVerdict("none", "No covering region matched the trajectory", summaryMeta);
+      setAutoMsg("No searched region explained the motion signature. Add a region hint or widen the storage tier.");
+      showNotice(dom.autoNotice, `No region matched after searching ${n} region${n === 1 ? "" : "s"}. Try a region hint or the Wide tier.`, "warn");
+      return;
+    }
+
+    const ad = res.auto_discovery || {};
+    const locked = Boolean(ad.locked);
+    const regionName = ev.locked_region_name || ad.selected_region_name || ev.map_summary?.name || "selected region";
+    const selId = ev.locked_region_id || ad.selected_region_id;
+    if (selId && S.auto.regions.has(String(selId))) {
+      const r = S.auto.regions.get(String(selId));
+      r.selected = true;
+      setCurrentRegion(String(selId));
+      renderRegionRow(r);
+      ensureRowVisible(r.el);
+    }
+    const key = resolveStatusKey(res);
+    const label = (STATUS[key] || STATUS.SEARCHING).label;
+    setPipe("verdict", locked ? "done" : "warn");
+    setStreamState(locked ? "LOCKED" : "BEST CANDIDATE", locked ? "s-ok" : "s-warn");
+    renderVerdict(
+      locked ? "lock" : "best",
+      locked ? `PINPOINT LOCK · ${regionName}` : `${label} · ${regionName}`,
+      `${summaryMeta} · confidence ${fmtPct(res.top_confidence_pct)} · p_null ${fmtProb(res.calibration?.p_null)}`
+    );
+    setAutoMsg(
+      locked
+        ? `Verified lock in ${regionName}. Active map switched; route, posterior and synced preview loaded.`
+        : `No verified lock. Showing the strongest region (${regionName}); treat as ${label.toLowerCase()}.`
+    );
+    showNotice(
+      dom.autoNotice,
+      locked ? `Located in ${regionName}.` : `Best candidate: ${regionName} (${label}).`,
+      locked ? "ok" : "warn"
+    );
+    ingestResult(res, "auto");
+  }
+
+  async function runAutoLocate() {
+    if (S.busy.kind || S.auto.running) return;
+    if (!S.file) {
+      showNotice(dom.autoNotice, "Select a driving clip first.", "error");
+      return;
+    }
+    const fd = appendVideoFields(new FormData());
+    fd.append("storage_tier", S.storageTier);
+    fd.append("region_hint", dom.regionHintInput.value.trim());
+
+    clearResult();
+    showNotice(dom.autoNotice, "");
+    showNotice(dom.videoNotice, "");
+    autoBegin();
+    const ctrl = new AbortController();
+    S.auto.ctrl = ctrl;
+    setBusy("auto", "AUTO · UPLOADING CLIP", dom.autoLocateBtn);
+    dom.autoLocateLabel.textContent = "Discovering";
+    syncActionStates();
+
+    let terminal = false;
+    try {
+      const resp = await fetch("/api/auto-locate", { method: "POST", body: fd, signal: ctrl.signal });
+      if (!resp.ok) {
+        const data = parseBody(await resp.text());
+        throw new Error(formatDetail(data.detail) || `Request failed (HTTP ${resp.status})`);
+      }
+      if (!resp.body || typeof resp.body.getReader !== "function") {
+        throw new Error("This browser cannot read streaming responses.");
+      }
+      setStreamState("RUNNING", "s-run");
+      setAutoMsg("Clip uploaded · waiting for the discovery worker");
+      setBusyText("AUTO · 1/4 NEURAL VO");
+      await readSse(resp.body, (ev) => {
+        if (handleAutoEvent(ev)) terminal = true;
+      });
+      if (!terminal) {
+        if (S.auto.cancelRequested) autoCancelled("Auto Discovery cancelled.");
+        else autoFail("The stream closed before a verdict was reported.");
+      }
+    } catch (err) {
+      if (err && err.name === "AbortError") {
+        if (!terminal) autoCancelled("Auto Discovery cancelled.");
+      } else if (!terminal) {
+        autoFail(err && err.message ? err.message : String(err));
+      }
+    } finally {
+      autoEnd();
+      clearBusy();
+      dom.autoLocateLabel.textContent = "Auto-Locate Worldwide";
+      refreshStatus();
+    }
+  }
+
+  async function cancelAutoLocate() {
+    if (!S.auto.running || S.auto.cancelRequested) return;
+    S.auto.cancelRequested = true;
+    syncActionStates();
+    setStreamState("CANCELLING", "s-warn");
+    setAutoMsg("Cancelling…");
+    setBusyText("AUTO · CANCELLING");
+    const ctrl = S.auto.ctrl;
+    const id = S.auto.jobId;
+    if (id) {
+      try {
+        await postJson(`/api/auto-locate/${encodeURIComponent(id)}/cancel`, {});
+      } catch (err) {
+        console.warn("[auto] cancel request failed", err);
+      }
+    }
+    if (ctrl) ctrl.abort();
   }
 
   // ------------------------------------------------------------------------
@@ -1783,9 +2691,7 @@
     setStateClass(dom.assessment, "st-idle");
     dom.assessState.textContent = "STANDBY";
     dom.assessMode.textContent = "";
-    dom.assessText.textContent = S.activeMap
-      ? "Run a video or a blind benchmark against the active map."
-      : "Load a map, then run a video or a blind benchmark.";
+    dom.assessText.textContent = idleAssessText();
     dom.hypModeNote.classList.add("hidden");
     dom.hypCount.textContent = "0";
     dom.hypList.replaceChildren();
@@ -1878,7 +2784,8 @@
     }
     setStateClass(dom.assessment, meta.cls);
     dom.assessState.textContent = meta.label;
-    const kindLabel = S.kind === "bench" ? "BENCHMARK" : S.kind === "sample" ? "REFERENCE" : "VIDEO";
+    const kindLabel =
+      S.kind === "bench" ? "BENCHMARK" : S.kind === "sample" ? "REFERENCE" : S.kind === "auto" ? "AUTO DISCOVERY" : "VIDEO";
     dom.assessMode.textContent = `${MODE_SHORT[S.mode]} · ${kindLabel}`;
     dom.assessText.textContent = `${meta.text} ${detail}`;
 
@@ -2141,12 +3048,12 @@
     setValueClass(dom.vsTop3, errClass(ev.best_top3_mean_error_m) || null);
   }
 
-  // Bring the synced (blurred) preview + GT card into view inside the left rail.
+  // Bring the synced preview + GT card into view inside the left rail.
   function revealVideoResult() {
     const visible = (el) => !el.classList.contains("hidden");
     const first = visible(dom.videoPreview) ? dom.videoPreview : visible(dom.videoScorecard) ? dom.videoScorecard : null;
     if (!first) return;
-    if (dom.paneVideo.classList.contains("hidden")) selectTab("video");
+    if (S.workflow === "manual" && dom.paneVideo.classList.contains("hidden")) selectTab("video");
     const last = visible(dom.videoScorecard) ? dom.videoScorecard : first;
     requestAnimationFrame(() => {
       const rail = first.closest(".rail");
@@ -2155,8 +3062,11 @@
       const a = first.getBoundingClientRect();
       const b = last.getBoundingClientRect();
       const margin = 10;
-      if (a.top >= rr.top + margin && b.bottom <= rr.bottom - margin) return;
-      const top = Math.max(0, rail.scrollTop + (a.top - rr.top) - margin);
+      // The sticky workflow switch covers the top of the rail viewport.
+      const bar = rail.querySelector(".mode-bar");
+      const topInset = (bar ? bar.offsetHeight : 0) + margin;
+      if (a.top >= rr.top + topInset && b.bottom <= rr.bottom - margin) return;
+      const top = Math.max(0, rail.scrollTop + (a.top - rr.top) - topInset);
       rail.scrollTo({ top, behavior: prefersReducedMotion() ? "auto" : "smooth" });
     });
   }
@@ -3707,6 +4617,47 @@
   }
 
   function wireEvents() {
+    // Workflow mode switch (Auto Discovery | Manual Map)
+    [dom.modeAutoBtn, dom.modeManualBtn].forEach((tab) => {
+      tab.addEventListener("click", () => setWorkflowMode(tab.dataset.wf));
+      tab.addEventListener("keydown", (e) => {
+        if (e.key === "ArrowRight" || e.key === "ArrowLeft" || e.key === "Home" || e.key === "End") {
+          e.preventDefault();
+          const toAuto = e.key === "Home" ? true : e.key === "End" ? false : tab === dom.modeManualBtn;
+          setWorkflowMode(toAuto ? "auto" : "manual", { focus: true });
+        }
+      });
+    });
+
+    // Storage tiers (radio group)
+    dom.tierGroup.addEventListener("click", (e) => {
+      const btn = e.target.closest(".tier");
+      if (!btn || btn.disabled) return;
+      setStorageTier(btn.dataset.tier);
+    });
+    dom.tierGroup.addEventListener("keydown", (e) => {
+      const keys = ["ArrowRight", "ArrowDown", "ArrowLeft", "ArrowUp"];
+      if (!keys.includes(e.key)) return;
+      const list = tierButtons();
+      const i = list.findIndex((b) => b.dataset.tier === S.storageTier);
+      if (i < 0 || list[i].disabled) return;
+      e.preventDefault();
+      const step = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : -1;
+      const next = list[(i + step + list.length) % list.length];
+      setStorageTier(next.dataset.tier);
+      next.focus();
+    });
+
+    // Auto Discovery
+    dom.autoLocateBtn.addEventListener("click", runAutoLocate);
+    dom.autoCancelBtn.addEventListener("click", cancelAutoLocate);
+    dom.regionHintInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !dom.autoLocateBtn.disabled) {
+        e.preventDefault();
+        runAutoLocate();
+      }
+    });
+
     // Clues
     dom.clueForm.addEventListener("submit", (e) => {
       e.preventDefault();
@@ -3720,14 +4671,28 @@
       if (dom.clueInput.value.trim()) runClueSearch(dom.clueInput.value, { explicit: false, fly: false });
     });
 
+    // City radius: slider (1–50 km) + uncapped numeric field, kept in sync.
     dom.radiusSlider.addEventListener("input", () => {
-      dom.radiusValue.textContent = `${currentRadius().toFixed(1)} km`;
-      renderPick();
+      setRadius(Number(dom.radiusSlider.value) || DEFAULT_RADIUS_KM, "slider");
     });
-    dom.radiusSlider.addEventListener("change", () => {
-      if (S.clue.last && S.clue.last.city_option && dom.clueInput.value.trim()) {
-        clearTimeout(S.clue.timer);
-        S.clue.timer = setTimeout(() => runClueSearch(dom.clueInput.value, { explicit: false, fly: false }), 200);
+    dom.radiusSlider.addEventListener("change", scheduleRadiusResearch);
+    dom.radiusInput.addEventListener("input", () => {
+      const v = parseRadius(dom.radiusInput.value);
+      if (v === null) {
+        dom.radiusInput.classList.toggle("invalid", dom.radiusInput.value.trim() !== "");
+        return;
+      }
+      setRadius(v, "input");
+    });
+    dom.radiusInput.addEventListener("change", () => {
+      const v = parseRadius(dom.radiusInput.value);
+      setRadius(v === null ? currentRadius() : v, "set");
+      scheduleRadiusResearch();
+    });
+    dom.radiusInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        dom.radiusInput.blur();
       }
     });
 
@@ -3782,20 +4747,12 @@
       e.stopPropagation();
       clearFile();
     });
-    dom.privacyToggle.addEventListener("change", syncPrivacyUi);
     dom.runVideoBtn.addEventListener("click", runVideo);
 
     dom.syncedVideo.addEventListener("click", togglePlay);
     dom.syncedVideo.addEventListener("error", () => {
       if (!S.hasVideo || !dom.syncedVideo.getAttribute("src")) return;
-      const privacy = Boolean(S.result && S.result.privacy_blur);
-      showNotice(
-        dom.videoNotice,
-        privacy
-          ? "Blurred preview unavailable (fail-closed). The server never falls back to the raw upload. Map playback continues without video."
-          : "Preview could not be decoded by the browser. Map playback continues without video.",
-        "warn"
-      );
+      showNotice(dom.videoNotice, "Preview could not be decoded by the browser. Map playback continues without video.", "warn");
       S.hasVideo = false;
       dom.videoPreview.classList.add("hidden");
     });
@@ -3904,9 +4861,20 @@
     if (!verifyDom()) return;
     wireEvents();
     selectTab("video");
-    syncPrivacyUi();
     syncBenchLabels();
-    dom.radiusValue.textContent = `${currentRadius().toFixed(1)} km`;
+    setRadius(DEFAULT_RADIUS_KM, "set");
+    let savedTier = null;
+    let savedWorkflow = null;
+    try {
+      savedTier = localStorage.getItem(TIER_PREF_KEY);
+      savedWorkflow = localStorage.getItem(WORKFLOW_PREF_KEY);
+    } catch {
+      /* storage unavailable */
+    }
+    setStorageTier(savedTier || "balanced", false);
+    // Auto Discovery is the default workflow; Manual Map is restored only if last used.
+    S.workflow = null;
+    setWorkflowMode(savedWorkflow === "manual" ? "manual" : "auto");
     setSpeed(1);
     setHypCollapsed(window.innerWidth < 1240);
     initMap();

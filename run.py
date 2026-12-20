@@ -71,9 +71,9 @@ def main() -> None:
 
     print(
         f"\n"
-        f"  ◈ DRIFTGEIST Tactical Geolocation Console\n"
+        f"  ◈ DRIFTGEIST v3 — Worldwide Video Geolocation Console\n"
         f"    URL    : {url}\n"
-        f"    City   : {args.city or 'Auto (cached Lisbon / lazy)'} ({args.radius_km:.1f} km)\n"
+        f"    Mode   : {f'Preload {args.city} ({args.radius_km:.1f} km)' if args.city else 'Auto Discovery (Worldwide · zero manual map needed)'}\n"
         f"    Press Ctrl+C to stop.\n",
         flush=True,
     )
