@@ -1372,16 +1372,21 @@ input.input-num {
 }
 
 .inst-del {
+  -webkit-appearance: none;
+  appearance: none;
+  font: inherit;
   flex: 0 0 28px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   border: 0;
   border-left: 1px solid transparent;
+  border-radius: 0;
   background: transparent;
   color: var(--text-3);
   cursor: pointer;
   padding: 0;
+  margin: 0;
   transition: color 0.12s ease, background 0.12s ease, border-color 0.12s ease;
 }
 

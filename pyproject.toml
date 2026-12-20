@@ -1,11 +1,85 @@
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "driftgeist"
 version = "5.0.0"
-description = "Global GPS-free video & trajectory geolocation via OpenStreetMap turn geometry"
+description = "Global GPS-free driving video and trajectory geolocation from OpenStreetMap road geometry"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
+authors = [
+    { name = "Tomás Correia" },
+]
+keywords = [
+    "geolocation",
+    "visual-odometry",
+    "openstreetmap",
+    "computer-vision",
+    "trajectory-matching",
+    "dashcam",
+    "map-matching",
+    "osint",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: GIS",
+    "Topic :: Scientific/Engineering :: Image Recognition",
+]
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.30.0",
+    "pydantic>=2.7.0",
+    "python-multipart>=0.0.9",
+    "numpy>=1.26.0",
+    "scipy>=1.12.0",
+    "numba>=0.60.0",
+    "opencv-python>=4.9.0",
+    "pillow>=10.0.0",
+    "requests>=2.31.0",
+    "faiss-cpu>=1.8.0",
+]
 
 [project.optional-dependencies]
-calibration = ["anycalib @ git+https://github.com/javrtg/AnyCalib.git"]
+neural = [
+    "torch>=2.2.0",
+    "torchvision>=0.17.0",
+    "transformers>=4.44.0",
+    "rapidocr-onnxruntime>=1.3.0",
+]
+calibration = [
+    "anycalib @ git+https://github.com/javrtg/AnyCalib.git",
+]
+benchmarks = [
+    "remotezip>=0.12.0",
+]
+dev = [
+    "pytest>=8.0.0",
+    "httpx>=0.27.0",
+]
+
+[project.scripts]
+driftgeist = "driftgeist.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/Toolbloxindex/driftgeist"
+Repository = "https://github.com/Toolbloxindex/driftgeist"
+Issues = "https://github.com/Toolbloxindex/driftgeist/issues"
+
+[tool.setuptools.packages.find]
+include = ["driftgeist*"]
+
+[tool.setuptools.package-data]
+driftgeist = ["web/*", "data/*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

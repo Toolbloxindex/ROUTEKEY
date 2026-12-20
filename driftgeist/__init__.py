@@ -1,4 +1,4 @@
-"""DRIFTGEIST — Global GPS-free video/trajectory geolocation via OpenStreetMap turn geometry."""
+"""DRIFTGEIST: Global GPS-free video and trajectory geolocation via OpenStreetMap turn geometry."""
 
 from __future__ import annotations
 

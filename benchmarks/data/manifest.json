@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
   "created_utc": "2026-12-19T20:08:14Z",
-  "data_dir": "/root/driftgeist/benchmarks/data",
+  "data_dir": "benchmarks/data",
   "summary": {
     "total_clips": 9,
     "gt_clips": 8,

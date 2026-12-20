@@ -24,11 +24,11 @@
     "real_video_completed": true
   },
   "screenshots": [
-    "/root/driftgeist/benchmarks/ui_screenshots/01_initial_1440.png",
-    "/root/driftgeist/benchmarks/ui_screenshots/01_initial_1280.png",
-    "/root/driftgeist/benchmarks/ui_screenshots/02_clues_tokyo_1440.png",
-    "/root/driftgeist/benchmarks/ui_screenshots/03_blind_benchmark_1440.png",
-    "/root/driftgeist/benchmarks/ui_screenshots/04_real_kitti_blur35_1440.png",
-    "/root/driftgeist/benchmarks/ui_screenshots/05_real_kitti_sat_1440.png"
+    "benchmarks/ui_screenshots/01_initial_1440.png",
+    "benchmarks/ui_screenshots/01_initial_1280.png",
+    "benchmarks/ui_screenshots/02_clues_tokyo_1440.png",
+    "benchmarks/ui_screenshots/03_blind_benchmark_1440.png",
+    "benchmarks/ui_screenshots/04_real_kitti_blur35_1440.png",
+    "benchmarks/ui_screenshots/05_real_kitti_sat_1440.png"
   ]
 }

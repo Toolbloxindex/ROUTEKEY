@@ -1471,5 +1471,12 @@ async def api_video(job_id: str) -> FileResponse:
     return FileResponse(path=str(target), media_type=media_type, filename=target.name)
 
 
+class _NoCacheStaticFiles(StaticFiles):
+    async def get_response(self, path: str, scope: Any) -> Any:
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
 if WEB_DIR.exists():
-    app.mount("/", StaticFiles(directory=str(WEB_DIR), html=True), name="web")
+    app.mount("/", _NoCacheStaticFiles(directory=str(WEB_DIR), html=True), name="web")

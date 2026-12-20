@@ -230,6 +230,11 @@ def main() -> int:
         except Exception:
             proc.kill()
 
+    for i, p_str in enumerate(report["screenshots"]):
+        try:
+            report["screenshots"][i] = str(Path(p_str).relative_to(ROOT))
+        except ValueError:
+            pass
     (OUT_DIR / "ui_audit_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(json.dumps(report, indent=2))
     return 0 if (not report["page_errors"] and not report["api_failures"]) else 1

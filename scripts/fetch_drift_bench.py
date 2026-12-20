@@ -3,8 +3,8 @@
 Fetch a compact (< 600 MB), legally public, multi-continent real-world driving
 benchmark suite with exact ground-truth routes and velocities for DRIFTGEIST.
 
-Output directory: /root/driftgeist/benchmarks/data/
-Manifest:         /root/driftgeist/benchmarks/data/manifest.json
+Output directory: benchmarks/data/
+Manifest:         benchmarks/data/manifest.json
 
 Sources (all legally public, zero auth / zero CAPTCHA):
   1. KITTI Raw (Karlsruhe, Germany — Europe, RHT, CC BY-NC-SA 3.0)

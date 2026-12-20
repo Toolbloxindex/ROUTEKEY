@@ -1641,18 +1641,8 @@
       S.drivingSide = c.driving_side;
       setSeg(dom.drivingSideGroup, "side", c.driving_side);
     }
-    if (isNum(c.hfov_deg)) {
-      let best = null;
-      let bestErr = Infinity;
-      [...dom.fovSelect.options].forEach((o) => {
-        if (!isNum(o.dataset.hfov) || o.value === "auto") return;
-        const err = Math.abs(Number(o.dataset.hfov) - Number(c.hfov_deg));
-        if (err < bestErr) {
-          bestErr = err;
-          best = o.value;
-        }
-      });
-      if (best !== null && bestErr <= 8) dom.fovSelect.value = best;
+    if ([...dom.fovSelect.options].some((o) => o.value === "auto")) {
+      dom.fovSelect.value = "auto";
     }
     if (isNum(c.duration_sec)) {
       const opts = [...dom.maxDurationSelect.options].map((o) => Number(o.value));

@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  python-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg libgl1 libglib2.0-0
+
+      - name: Install Python dependencies (CPU)
+        run: |
+          python -m pip install --upgrade pip
+          pip install fastapi uvicorn pydantic python-multipart numpy scipy numba opencv-python-headless pillow requests faiss-cpu pytest httpx
+
+      - name: Syntax check Python and JS
+        run: |
+          python -m py_compile driftgeist/*.py run.py
+          node --check driftgeist/web/app.js
+
+      - name: Run CPU test suite
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+        run: pytest -v tests/
+
+  rust-compiler:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build and test driftgeist-compile
+        working-directory: rust/driftgeist-compile
+        run: cargo test --release

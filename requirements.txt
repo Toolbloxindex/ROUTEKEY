@@ -1,0 +1,18 @@
+# Core runtime (works on CPU, macOS Apple Silicon, and Linux)
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+pydantic>=2.7.0
+python-multipart>=0.0.9
+numpy>=1.26.0
+scipy>=1.12.0
+numba>=0.60.0
+opencv-python>=4.9.0
+pillow>=10.0.0
+requests>=2.31.0
+faiss-cpu>=1.8.0
+
+# Neural acceleration, zero-clue worldwide geo-prior (StreetCLIP), depth fallback, and scene OCR
+torch>=2.2.0
+torchvision>=0.17.0
+transformers>=4.44.0
+rapidocr-onnxruntime>=1.3.0
