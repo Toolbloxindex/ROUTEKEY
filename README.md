@@ -82,6 +82,21 @@ cd ../..
 
 ---
 
+## Try It Yourself: Sample Driving Videos
+
+Every sample clip below has **all GPS, EXIF, and audio metadata stripped** and is hosted on the [`v1.0.0` GitHub Release](https://github.com/Toolbloxindex/routekey/releases/tag/v1.0.0) so `git clone` stays lightweight. Every clip has been verified end to end in both **Auto Discovery** and **Manual Map** modes (pure `Auto` FOV, default settings).
+
+| Sample Video (Direct Download) | Size | Location & Camera | Auto Discovery | Manual Map |
+|---|---:|---|---|---|
+| **[`sample_lisbon_portugal.mp4`](https://github.com/Toolbloxindex/routekey/releases/download/v1.0.0/sample_lisbon_portugal.mp4)** | 96 MB | Lisbon, Portugal (RHT, sky-pitched smartphone, 180s) | **Zero clue** (`Balanced` or `Lean`): ranks `#1 portugal` (2.38M edges), **`PINPOINT_LOCK`** (`p_null=0.0037`, Avenida da Boa Esperanca) | City `38.77, -9.10` (`4.0 km`) or `Portugal` shard: **`PINPOINT_LOCK`** (`p_null=0.0003`) |
+| **[`sample_karlsruhe_city_germany.mp4`](https://github.com/Toolbloxindex/routekey/releases/download/v1.0.0/sample_karlsruhe_city_germany.mp4)** | 25 MB | Karlsruhe, Germany (RHT, KITTI Raw `2011_10_03_drive_0027`, CC BY-NC-SA 3.0) | **Zero clue** (`Balanced` or `Lean`): ranks `#1 baden-wuerttemberg` (2.1M edges), **`PINPOINT_LOCK`** (`4.1 m` error, Feldbergplatz) | City `Karlsruhe` (`4.0 km`): **`PINPOINT_LOCK`** (`4.9 m` error, `p_null=0.0004`) |
+| **[`sample_karlsruhe_loop_germany.mp4`](https://github.com/Toolbloxindex/routekey/releases/download/v1.0.0/sample_karlsruhe_loop_germany.mp4)** | 30 MB | Karlsruhe, Germany (RHT, KITTI Raw `2011_09_30_drive_0033`, clip from demo video, CC BY-NC-SA 3.0) | **Zero clue** (`Balanced` or `Lean`): ranks `#1 baden-wuerttemberg` (2.1M edges), **`PINPOINT_LOCK`** (`13.4 m` error, Rehbuckel) | Regional shard `Regierungsbezirk Karlsruhe` (477k edges): **`PINPOINT_LOCK`** (`3.1 m` symmetric error, `100.0%` overlap) |
+| **[`sample_cheshire_uk_lht.mp4`](https://github.com/Toolbloxindex/routekey/releases/download/v1.0.0/sample_cheshire_uk_lht.mp4)** | 43 MB | Cheshire, United Kingdom (LHT, wide-angle dashcam, UK-Road-DashCam `002`, MIT) | Region hint `Cheshire` (`Lean`): **`ROAD_IDENTIFIED`** (`93.5%`, `23.0 m` error, Brydson Crescent) | City `53.09, -2.44` (`4.5 km`) or `Cheshire` shard: **`ROAD_IDENTIFIED`** (`23.0 m` error) |
+
+> **Tip for quick testing:** For the fastest first run without building the Rust PBF compiler, switch to **Manual Map**, type **`Karlsruhe`** (`4.0 km`), click **Load City**, and drop in `sample_karlsruhe_city_germany.mp4` (25 MB). To test full zero-clue **Auto Discovery**, build `rust/routekey-compile` once and drop in `sample_lisbon_portugal.mp4` or `sample_karlsruhe_city_germany.mp4` with no hint at all.
+
+---
+
 ## Benchmark Results (v1.0.0)
 
 All evaluations below use **pure `Auto` FOV (zero ground-truth camera metadata)**, **zero GPS/HUD inputs**, and real driving videos across Germany (KITTI Raw, RHT), California (comma2k19, RHT), the United Kingdom (UK-Road-DashCam, LHT wide-angle dashcam), and Portugal (sky-pitched smartphone mount).
