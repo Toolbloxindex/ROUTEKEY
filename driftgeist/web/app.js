@@ -632,12 +632,10 @@
 
     document.querySelectorAll("[data-run-sample]").forEach((b) => {
       const blocked = b.dataset.blocked === "1";
-      b.disabled = busy || !hasMap || blocked;
+      b.disabled = busy || blocked;
       b.title = blocked
         ? "Clip has no drive_id"
-        : !hasMap
-        ? "Load a map first"
-        : `Run ${b.dataset.runSample} on ${S.activeMap.name || "the active map"}`;
+        : `Run ${b.dataset.runSample} (auto-loads matching local map if needed)`;
     });
   }
 
@@ -1336,10 +1334,6 @@
     if (S.busy.kind) return;
     const id = c && c.drive_id ? String(c.drive_id) : "";
     if (!id) return;
-    if (!S.activeMap) {
-      showNotice(dom.videoNotice, "Load a map first — the reference clip is matched against the active road graph.", "error");
-      return;
-    }
     applyClipParams(c);
     const privacy = dom.privacyToggle.checked;
     const body = {
@@ -1351,22 +1345,31 @@
       inference_mode: dom.inferenceModeSelect.value || "offline",
       speed_estimator: dom.speedEstimatorSelect.value || "ground_plane",
       driving_side_clue: S.drivingSide,
+      auto_load_map: true,
     };
 
     pause();
     teardownVideo();
     dom.videoScorecard.classList.add("hidden");
+    const targetRegion = c.region || (S.activeMap && S.activeMap.name) || "clip region";
     setBusy("sample", `REFERENCE ${shortDriveId(id)} · ${privacy ? "BLURRING · " : ""}VO · MATCHING`, btn);
     showNotice(
       dom.videoNotice,
       privacy
-        ? `Running ${id} on ${S.activeMap.name || "the active map"} — frames blurred (35×35) before optical flow.`
-        : `Running ${id} on ${S.activeMap.name || "the active map"} — privacy blur is OFF; the unblurred clip will be served back for preview.`,
+        ? `Running ${id} (${targetRegion}) — auto-loading map if needed; frames blurred (35×35) before optical flow.`
+        : `Running ${id} (${targetRegion}) — privacy blur is OFF; the unblurred clip will be served back for preview.`,
       privacy ? "info" : "warn"
     );
     try {
       const res = await postJson("/api/benchmarks/run-sample", body);
-      showNotice(dom.videoNotice, "");
+      if (res.auto_loaded_map && res.map_summary) {
+        setActiveMap(res.map_summary);
+      }
+      showNotice(
+        dom.videoNotice,
+        res.auto_loaded_map ? `Auto-loaded ${res.map_summary?.name || targetRegion} map to cover ${id}.` : "",
+        res.auto_loaded_map ? "info" : "info"
+      );
       ingestResult(res, "sample");
       refreshStatus();
     } catch (err) {

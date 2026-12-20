@@ -217,37 +217,35 @@ def test_pure_right_turn_negative_90_deg(tmp_path: Path) -> None:
     )
 
 
-def test_heavy_privacy_blur_stress_90_deg(tmp_path: Path) -> None:
-    """Test 3: Heavy Privacy-Blur Stress Test (blur_ksize=35) -> still within +/-18% of +pi/2."""
+def test_clean_preview_export_and_90_deg_turn(tmp_path: Path) -> None:
+    """Test 3: Clean unblurred preview export preserves image sharpness and +/-12% yaw accuracy."""
     video = _render_pinhole_pan_video(
-        tmp_path / "left_90_blur.mp4",
+        tmp_path / "left_90_clean.mp4",
         total_yaw_rad=+math.pi / 2.0,
         duration_sec=5.0,
         fps=16.0,
         hfov_deg=82.0,
         seed=303,
     )
-    preview_path = tmp_path / "blurred_preview.mp4"
+    preview_path = tmp_path / "clean_preview.mp4"
     res = extract_video_motion(
         video,
         hfov_deg=82.0,
-        privacy_blur=True,
-        blur_ksize=35,
         target_fps=8.0,
         output_preview_path=preview_path,
     )
 
     total_yaw = float(np.trapezoid(res["yaw_rate_rad_s"], res["timestamps"]))
     assert total_yaw > 0.0
-    assert math.isclose(total_yaw, math.pi / 2.0, rel_tol=0.18), (
-        f"Blurred left-turn yaw {math.degrees(total_yaw):.2f} deg outside +/-18% of +90 deg"
+    assert math.isclose(total_yaw, math.pi / 2.0, rel_tol=0.12), (
+        f"Clean left-turn yaw {math.degrees(total_yaw):.2f} deg outside +/-12% of +90 deg"
     )
-    assert res["meta"]["privacy_blur"] is True
-    assert res["meta"]["blur_ksize"] == 35
+    assert res["meta"]["privacy_blur"] is False
+    assert res["meta"]["blur_ksize"] == 0
     assert res["meta"]["preview_path"] == str(preview_path)
     assert preview_path.exists() and preview_path.stat().st_size > 1000
 
-    # Verify the exported preview video is actually heavily blurred compared to source
+    # Verify the exported preview video stays sharp (NOT blurred)
     cap_src = cv2.VideoCapture(str(video))
     ok_s, f_src = cap_src.read()
     cap_src.release()
@@ -258,8 +256,8 @@ def test_heavy_privacy_blur_stress_90_deg(tmp_path: Path) -> None:
     f_src_small = cv2.resize(f_src, (f_prv.shape[1], f_prv.shape[0]), interpolation=cv2.INTER_AREA)
     lap_src = float(cv2.Laplacian(cv2.cvtColor(f_src_small, cv2.COLOR_BGR2GRAY), cv2.CV_64F).var())
     lap_prv = float(cv2.Laplacian(cv2.cvtColor(f_prv, cv2.COLOR_BGR2GRAY), cv2.CV_64F).var())
-    assert lap_prv < 0.15 * lap_src, (
-        f"Preview does not appear heavily blurred: src_lap={lap_src:.1f}, prv_lap={lap_prv:.1f}"
+    assert lap_prv > 0.35 * lap_src, (
+        f"Clean preview unexpectedly degraded: src_lap={lap_src:.1f}, prv_lap={lap_prv:.1f}"
     )
 
 

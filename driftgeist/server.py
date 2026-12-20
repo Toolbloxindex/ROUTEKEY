@@ -35,11 +35,13 @@ from typing import Any
 import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from driftgeist import __version__
+from driftgeist.auto_search import AutoSearchRegistry, run_auto_discovery_sync
+from driftgeist.geo_prior import STORAGE_TIERS
 from driftgeist.geofabrik_catalog import (
     DEFAULT_SHARDS_DIR,
     RUST_COMPILER_BIN,
@@ -98,6 +100,7 @@ class _ServerState:
         self.active_graph: RoadGraph | None = None
         self.active_index: Any = None  # Cached HybridRegionIndex for large shards
         self.map_lock = asyncio.Lock()
+        self.auto_registry = AutoSearchRegistry()
         self.initial_city: str | None = os.environ.get("DRIFTGEIST_CITY") or None
         self.initial_radius_km: float = float(os.environ.get("DRIFTGEIST_RADIUS_KM", "3.0"))
 
@@ -150,6 +153,7 @@ def _get_system_info() -> dict[str, Any]:
     cuda_ready = False
     mps_ready = False
     depth_deps = False
+    tv_deps = False
     try:
         import torch
 
@@ -161,6 +165,8 @@ def _get_system_info() -> dict[str, Any]:
             gpu_name = f"{chip} (Apple Metal MPS)" if "apple" in chip.lower() else "Apple Metal (MPS)"
         import transformers  # noqa: F401
         depth_deps = True
+        import torchvision  # noqa: F401
+        tv_deps = True
     except Exception:
         pass
 
@@ -171,6 +177,8 @@ def _get_system_info() -> dict[str, Any]:
         "cuda_ready": cuda_ready,
         "mps_ready": mps_ready,
         "depth_ready": bool((cuda_ready or mps_ready) and depth_deps),
+        "neural_vo_ready": bool((cuda_ready or mps_ready) and depth_deps and tv_deps),
+        "geo_prior_ready": bool(depth_deps),
         "arch": platform.machine(),
         "cores": os.cpu_count() or 1,
         "os": platform.system(),
@@ -455,7 +463,7 @@ app.add_middleware(
 
 class MapLoadRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=200)
-    radius_km: float = Field(default=3.0, ge=0.5, le=20.0)
+    radius_km: float = Field(default=3.0, ge=0.25)
     mode: str = Field(default="city", description="'city' | 'region_shard' | 'cached'")
     force_refresh: bool = False
 
@@ -470,18 +478,17 @@ class StressTestRequest(BaseModel):
 
 
 class StoragePruneRequest(BaseModel):
-    max_total_mb: float = Field(default=1024.0, ge=50.0, le=8192.0)
+    max_total_mb: float = Field(default=2048.0, ge=50.0, le=32768.0)
 
 
 class RunSampleRequest(BaseModel):
     drive_id: str = Field(..., min_length=1, max_length=120)
-    privacy_blur: bool = True
-    blur_ksize: int = Field(default=35, ge=25, le=99)
     fov_preset: str = Field(default="auto")
     max_duration_sec: float = Field(default=180.0, ge=10.0, le=300.0)
     inference_mode: str = Field(default="offline")
-    speed_estimator: str = Field(default="ground_plane")
+    speed_estimator: str = Field(default="neural")
     driving_side_clue: str = Field(default="auto")
+    auto_load_map: bool = True
 
 
 @app.get("/api/status")
@@ -496,13 +503,17 @@ async def api_status() -> dict[str, Any]:
         "cached_maps": _scan_cached_maps(),
         "compiled_shards": storage["shards"],
         "storage": {k: v for k, v in storage.items() if k != "shards"},
+        "storage_tiers": list(STORAGE_TIERS.values()),
         "preset_cities": PRESET_CITIES,
         "builtin_cities": sorted({display for (_, _, display) in BUILTIN_CITIES.values()}),
         "fov_presets": _serialize_fov_presets(),
         "inference_modes": ["offline", "live", "fixed_lag"],
-        "speed_estimators": ["ground_plane", "fused", "depth"],
+        "speed_estimators": ["neural", "ground_plane", "fused", "depth"],
         "video_vo_ready": True,
         "depth_gpu_ready": bool(sys_info["depth_ready"]),
+        "neural_vo_ready": bool(sys_info["neural_vo_ready"]),
+        "geo_prior_ready": bool(sys_info["geo_prior_ready"]),
+        "max_radius_km": None,
         "rust_compiler_ready": RUST_COMPILER_BIN.exists(),
     }
 
@@ -511,7 +522,7 @@ async def api_status() -> dict[str, Any]:
 async def api_clues_search(
     q: str = Query(default="", max_length=200),
     driving_side: str = Query(default="auto", max_length=16),
-    radius_km: float = Query(default=4.0, ge=0.5, le=20.0),
+    radius_km: float = Query(default=4.0, ge=0.25),
 ) -> dict[str, Any]:
     """Resolve user geographic clues BEFORE downloading anything, showing exact MB footprint!"""
     catalog = get_catalog()
@@ -733,8 +744,6 @@ def _run_locate_video_sync(
     graph: RoadGraph,
     input_path: Path,
     preview_path: Path | None,
-    privacy_blur: bool,
-    blur_ksize: int,
     fov_preset: str,
     max_duration_sec: float,
     inference_mode: str,
@@ -744,17 +753,12 @@ def _run_locate_video_sync(
     delete_raw_after: bool = True,
     hfov_deg: float | None = None,
 ) -> tuple[dict[str, Any], Path]:
-    ksize = max(25, int(blur_ksize)) if privacy_blur else 0
-    if ksize > 0 and ksize % 2 == 0:
-        ksize += 1
-
     try:
         vo = extract_video_motion(
             video_path=str(input_path),
             fov_preset=fov_preset,
             hfov_deg=hfov_deg,
-            privacy_blur=privacy_blur,
-            blur_ksize=ksize or 35,
+            privacy_blur=False,
             target_fps=8.0,
             max_duration_sec=float(np.clip(max_duration_sec, 10.0, 300.0)),
             output_preview_path=str(preview_path) if preview_path is not None else None,
@@ -763,29 +767,14 @@ def _run_locate_video_sync(
             return_extended=True,
         )
 
-        # ---- BUG #5 FIX: STRICT FAIL-CLOSED PRIVACY MODE ----
-        if privacy_blur:
-            if (
-                preview_path is None
-                or not preview_path.exists()
-                or preview_path.stat().st_size < 256
-            ):
-                raise RuntimeError(
-                    "Fail-closed privacy guard: blurred preview generation failed. "
-                    "Refusing to fall back to raw unblurred video."
-                )
+        if preview_path is not None and preview_path.exists() and preview_path.stat().st_size > 256:
             served_path = _ensure_h264_mp4(preview_path)
-            if not served_path.exists() or served_path.stat().st_size < 256:
-                raise RuntimeError("Fail-closed privacy guard: blurred H.264 preview invalid.")
         else:
-            if preview_path is not None and preview_path.exists() and preview_path.stat().st_size > 0:
-                served_path = _ensure_h264_mp4(preview_path)
-            else:
-                served_path = job_dir / "preview.mp4"
-                shutil.copyfile(input_path, served_path)
-                served_path = _ensure_h264_mp4(served_path)
+            served_path = job_dir / "preview.mp4"
+            shutil.copyfile(input_path, served_path)
+            served_path = _ensure_h264_mp4(served_path)
     finally:
-        # Auto-delete raw upload immediately so unblurred source video NEVER persists on disk!
+        # Remove raw upload after clean preview transcode so disk cache stays compact
         if delete_raw_after and input_path.exists():
             input_path.unlink(missing_ok=True)
 
@@ -815,9 +804,7 @@ def _run_locate_video_sync(
             "vo_v2": vo.get("vo_v2", {}),
             "entropy": vo.get("entropy", {}),
             "maneuvers": vo.get("maneuvers", []),
-            "privacy_blur": bool(privacy_blur),
             "raw_deleted": bool(delete_raw_after),
-            "blur_ksize": ksize if privacy_blur else 0,
             "fov_preset": fov_preset,
         },
         served_path,
@@ -827,12 +814,10 @@ def _run_locate_video_sync(
 @app.post("/api/locate-video")
 async def api_locate_video(
     video: UploadFile = File(...),
-    privacy_blur: bool = Form(True),
-    blur_ksize: int = Form(35),
     fov_preset: str = Form("auto"),
     max_duration_sec: float = Form(180.0),
     inference_mode: str = Form("offline"),
-    speed_estimator: str = Form("ground_plane"),
+    speed_estimator: str = Form("neural"),
     driving_side_clue: str = Form("auto"),
 ) -> dict[str, Any]:
     graph = await _ensure_active_graph()
@@ -869,8 +854,6 @@ async def api_locate_video(
             graph,
             input_path,
             preview_path,
-            bool(privacy_blur),
-            int(blur_ksize),
             str(fov_preset),
             float(max_duration_sec),
             str(inference_mode),
@@ -894,7 +877,6 @@ async def api_locate_video(
         "job_id": job_id,
         "original_filename": orig_name,
         "served_file": served_path.name,
-        "privacy_blur": bool(privacy_blur),
     }
     (job_dir / "job.json").write_text(json.dumps(job_meta), encoding="utf-8")
 
@@ -902,6 +884,124 @@ async def api_locate_video(
     payload["video_url"] = f"/api/video/{job_id}"
     payload["filename"] = orig_name
     return payload
+
+
+@app.post("/api/auto-locate")
+async def api_auto_locate(
+    video: UploadFile = File(...),
+    storage_tier: str = Form("balanced"),
+    fov_preset: str = Form("auto"),
+    max_duration_sec: float = Form(180.0),
+    inference_mode: str = Form("offline"),
+    speed_estimator: str = Form("neural"),
+    driving_side_clue: str = Form("auto"),
+    region_hint: str = Form(""),
+) -> StreamingResponse:
+    """Worldwide Auto-Map Discovery: streams real-time SSE events across ranking, download, compile, search, and eviction."""
+    orig_name = video.filename or "clip.mp4"
+    ext = Path(orig_name).suffix.lower()
+    if ext not in ALLOWED_VIDEO_EXTS:
+        ext = ".mp4"
+
+    job_id = uuid.uuid4().hex[:12]
+    job_dir = JOBS_CACHE_DIR / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    input_path = job_dir / f"input{ext}"
+
+    try:
+        with input_path.open("wb") as out_f:
+            while True:
+                chunk = await video.read(1024 * 1024)
+                if not chunk:
+                    break
+                out_f.write(chunk)
+    finally:
+        await video.close()
+
+    if not input_path.exists() or input_path.stat().st_size == 0:
+        input_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="Uploaded video file is empty.")
+
+    preview_path = job_dir / "preview.mp4"
+    job = state.auto_registry.register(job_id)
+
+    def _on_graph(selected_graph: RoadGraph) -> None:
+        state.active_graph = selected_graph
+        state.active_index = None
+
+    def _worker() -> None:
+        try:
+            out = run_auto_discovery_sync(
+                job=job,
+                video_path=input_path,
+                preview_path=preview_path,
+                orig_filename=orig_name,
+                storage_tier=storage_tier,
+                fov_preset=fov_preset,
+                max_duration_sec=float(max_duration_sec),
+                inference_mode=inference_mode,
+                speed_estimator=speed_estimator,
+                driving_side_clue=driving_side_clue,
+                region_hint=region_hint,
+                maps_dir=MAPS_CACHE_DIR,
+                shards_dir=SHARDS_CACHE_DIR,
+                indices_dir=INDEX_CACHE_DIR,
+                jobs_dir=JOBS_CACHE_DIR,
+                extract_vo_fn=extract_video_motion,
+                match_graph_fn=_match_on_graph_smart,
+                ensure_h264_fn=_ensure_h264_mp4,
+                on_graph_selected=_on_graph,
+                delete_raw_after=True,
+            )
+            served = out["served_path"] if out else preview_path
+            if served.exists():
+                job_meta = {
+                    "job_id": job_id,
+                    "original_filename": orig_name,
+                    "served_file": served.name,
+                }
+                (job_dir / "job.json").write_text(json.dumps(job_meta), encoding="utf-8")
+        except Exception as exc:
+            logger.exception("Auto-discovery failed for job=%s", job_id)
+            job.emit("error", {"detail": str(exc)})
+        finally:
+            if input_path.exists():
+                input_path.unlink(missing_ok=True)
+            job.finish()
+
+    import threading
+    t = threading.Thread(target=_worker, name=f"auto-locate-{job_id}", daemon=True)
+    t.start()
+
+    async def _sse_gen():
+        import queue as _q
+        while True:
+            try:
+                ev = await asyncio.to_thread(job.events.get, True, 1.0)
+            except _q.Empty:
+                yield ": heartbeat\n\n"
+                continue
+            if ev is None:
+                break
+            yield f"data: {json.dumps(ev)}\n\n"
+
+    return StreamingResponse(
+        _sse_gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.post("/api/auto-locate/{job_id}/cancel")
+async def api_auto_locate_cancel(job_id: str) -> dict[str, Any]:
+    if not JOB_ID_RE.match(job_id):
+        raise HTTPException(status_code=400, detail="Invalid job id.")
+    ok = state.auto_registry.cancel(job_id)
+    return {"job_id": job_id, "cancelled": bool(ok)}
 
 
 @app.get("/api/benchmarks/samples")
@@ -940,6 +1040,69 @@ async def api_benchmark_run_sample(req: RunSampleRequest) -> dict[str, Any]:
     if data_root not in vpath.parents or not vpath.is_file():
         raise HTTPException(status_code=404, detail="Reference clip video file missing on host.")
 
+    # Resolve target coordinates/bbox for this reference clip so 1-click Run
+    # can auto-load a matching local city extract when the active map doesn't cover the full route.
+    target_latlon: tuple[float, float] | None = None
+    target_bbox: tuple[float, float, float, float] | None = None
+    if clip.get("has_gt") and clip.get("gt_file"):
+        gt_probe = (data_root / str(clip["gt_file"])).resolve()
+        if data_root in gt_probe.parents and gt_probe.is_file():
+            try:
+                gt_meta = json.loads(gt_probe.read_text(encoding="utf-8"))
+                glat = np.asarray(gt_meta["lat"], dtype=np.float64)
+                glon = np.asarray(gt_meta["lon"], dtype=np.float64)
+                if len(glat) > 0 and len(glon) > 0:
+                    target_latlon = (float(np.mean(glat)), float(np.mean(glon)))
+                    target_bbox = (
+                        float(np.min(glat)),
+                        float(np.min(glon)),
+                        float(np.max(glat)),
+                        float(np.max(glon)),
+                    )
+            except Exception:
+                target_latlon = None
+                target_bbox = None
+    if target_latlon is None and isinstance(clip.get("start_latlon"), (list, tuple)) and len(clip["start_latlon"]) == 2:
+        try:
+            target_latlon = (float(clip["start_latlon"][0]), float(clip["start_latlon"][1]))
+        except Exception:
+            target_latlon = None
+
+    def _graph_covers_clip(g: RoadGraph | None) -> bool:
+        if g is None:
+            return False
+        if target_bbox is not None:
+            s_lat, w_lon, n_lat, e_lon = g.bbox
+            gs, gw, gn, ge = target_bbox
+            pad = 0.0025  # ~250 m margin so route never clips a map edge
+            return bool(s_lat + pad <= gs and gn <= n_lat - pad and w_lon + pad <= gw and ge <= e_lon - pad)
+        if target_latlon is not None:
+            s_lat, w_lon, n_lat, e_lon = g.bbox
+            la, lo = target_latlon
+            return bool(s_lat <= la <= n_lat and w_lon <= lo <= e_lon)
+        reg = str(clip.get("region") or "").split(",")[0].strip().lower()
+        return bool(reg and reg in str(g.name or "").lower())
+
+    auto_loaded_map = False
+    if req.auto_load_map and not _graph_covers_clip(state.active_graph):
+        map_query = (
+            f"{target_latlon[0]:.4f}, {target_latlon[1]:.4f}"
+            if target_latlon is not None
+            else str(clip.get("region") or "").strip()
+        )
+        if map_query:
+            async with state.map_lock:
+                if not _graph_covers_clip(state.active_graph):
+                    try:
+                        loaded = await asyncio.to_thread(
+                            load_or_fetch_city_graph, map_query, 4.5, MAPS_CACHE_DIR, False
+                        )
+                        state.active_graph = loaded
+                        state.active_index = None
+                        auto_loaded_map = True
+                    except Exception as exc:
+                        logger.warning("Auto-load map failed for sample %s (%s): %s", req.drive_id, map_query, exc)
+
     graph = await _ensure_active_graph()
 
     job_id = uuid.uuid4().hex[:12]
@@ -962,8 +1125,6 @@ async def api_benchmark_run_sample(req: RunSampleRequest) -> dict[str, Any]:
             graph,
             vpath,
             preview_path,
-            bool(req.privacy_blur),
-            int(req.blur_ksize),
             str(req.fov_preset),
             float(req.max_duration_sec),
             str(req.inference_mode),
@@ -985,7 +1146,6 @@ async def api_benchmark_run_sample(req: RunSampleRequest) -> dict[str, Any]:
         "job_id": job_id,
         "original_filename": vpath.name,
         "served_file": served_path.name,
-        "privacy_blur": bool(req.privacy_blur),
     }
     (job_dir / "job.json").write_text(json.dumps(job_meta), encoding="utf-8")
 
@@ -1035,6 +1195,9 @@ async def api_benchmark_run_sample(req: RunSampleRequest) -> dict[str, Any]:
     payload["filename"] = vpath.name
     payload["sample_drive_id"] = req.drive_id
     payload["sample_region"] = clip.get("region")
+    payload["auto_loaded_map"] = auto_loaded_map
+    if auto_loaded_map:
+        payload["map_summary"] = graph.summary()
     if gt_geojson_coords is not None:
         payload["gt_geojson_coords"] = gt_geojson_coords
     if gt_in_active_map is not None:
@@ -1053,19 +1216,13 @@ async def api_video(job_id: str) -> FileResponse:
         raise HTTPException(status_code=404, detail="Video job not found.")
 
     target: Path | None = None
-    privacy_blur = True  # Fail-closed default if metadata missing!
     job_meta_path = job_dir / "job.json"
     if job_meta_path.exists():
         try:
             meta = json.loads(job_meta_path.read_text(encoding="utf-8"))
-            privacy_blur = bool(meta.get("privacy_blur", True))
             cand = job_dir / str(meta.get("served_file", ""))
             if cand.is_file() and cand.resolve().parent == job_dir.resolve():
-                if privacy_blur and cand.name.startswith("input"):
-                    raise HTTPException(status_code=500, detail="Fail-closed privacy violation blocked.")
                 target = cand
-        except HTTPException:
-            raise
         except Exception:
             target = None
 
@@ -1073,13 +1230,9 @@ async def api_video(job_id: str) -> FileResponse:
         preview = job_dir / "preview.mp4"
         if preview.is_file():
             target = preview
-        elif not privacy_blur:
-            inputs = sorted(job_dir.glob("input.*"))
-            if inputs:
-                target = inputs[0]
 
     if target is None or not target.is_file():
-        raise HTTPException(status_code=404, detail="Blurred preview asset not available (fail-closed).")
+        raise HTTPException(status_code=404, detail="Video preview asset not available.")
 
     ext = target.suffix.lower()
     media_type = {

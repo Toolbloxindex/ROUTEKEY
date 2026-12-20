@@ -20,7 +20,8 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+import threading
 
 import requests
 
@@ -42,12 +43,13 @@ LHT_ISO2 = frozenset(
 
 LHT_REGION_HINTS = frozenset(
     {
-        "great-britain", "england", "scotland", "wales", "greater-london",
+        "united-kingdom", "britain-and-ireland", "great-britain", "england",
+        "scotland", "wales", "greater-london",
         "northern-ireland", "ireland-and-northern-ireland", "japan", "kanto",
         "kansai", "chubu", "kyushu", "hokkaido", "tohoku", "chugoku", "shikoku",
         "australia", "new-zealand", "new-south-wales", "victoria", "queensland",
         "malaysia-singapore-brunei", "thailand", "indonesia", "india", "south-africa",
-        "malta", "cyprus", "hong-kong",
+        "south-africa-and-lesotho", "malta", "cyprus", "hong-kong",
     }
 )
 
@@ -288,11 +290,14 @@ def compile_geofabrik_region(
     bbox: tuple[float, float, float, float] | None = None,
     force_rebuild: bool = False,
     max_pbf_mb: float = 950.0,
+    custom_shard_id: str | None = None,
+    progress_cb: Callable[[str, float, str], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> Path:
     """Download a Geofabrik .osm.pbf on demand, compile to compact binary shard, and delete raw PBF.
 
-    This ensures users NEVER accumulate huge raw PBF files on disk while supporting country-
-    and region-scale search anywhere on Earth.
+    Supports optional ``progress_cb(stage, pct, detail)`` and ``cancel_event`` for real-time
+    Auto-Map Discovery streaming and instant user cancellation.
     """
     catalog = get_catalog()
     rec = catalog.get(region_id)
@@ -300,9 +305,11 @@ def compile_geofabrik_region(
         raise ValueError(f"Unknown Geofabrik region '{region_id}'.")
 
     rid = rec["id"]
-    safe_id = re.sub(r"[^a-zA-Z0-9_-]+", "_", rid)
+    safe_id = re.sub(r"[^a-zA-Z0-9_-]+", "_", custom_shard_id or rid)
     out_dir = shards_dir / safe_id
     if (out_dir / "manifest.json").exists() and not force_rebuild:
+        if progress_cb is not None:
+            progress_cb("cached", 100.0, f"Using cached shard {rec['name']}")
         return out_dir
 
     if not RUST_COMPILER_BIN.exists():
@@ -314,13 +321,16 @@ def compile_geofabrik_region(
     size_mb = catalog.probe_pbf_size_mb(rid)
     if size_mb is not None and size_mb > max_pbf_mb:
         raise ValueError(
-            f"Region '{rec['name']}' raw extract is {size_mb:.0f} MB (exceeds lightweight safety cap "
-            f"{max_pbf_mb:.0f} MB). Please narrow your clue to a smaller state/metro subregion or city radius."
+            f"Region '{rec['name']}' raw extract is {size_mb:.0f} MB (exceeds storage-tier limit "
+            f"{max_pbf_mb:.0f} MB). Raise your storage tier or narrow to a subregion."
         )
 
     shards_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="dg_pbf_") as tmp_str:
         pbf_path = Path(tmp_str) / f"{safe_id}.osm.pbf"
+        if progress_cb is not None:
+            sz_txt = f" ({size_mb:.1f} MB)" if size_mb else ""
+            progress_cb("downloading", 0.0, f"Downloading {rec['name']}{sz_txt}")
         with requests.get(
             rec["pbf_url"],
             stream=True,
@@ -328,10 +338,31 @@ def compile_geofabrik_region(
             timeout=(15.0, 300.0),
         ) as resp:
             resp.raise_for_status()
+            total_bytes = int(resp.headers.get("Content-Length") or 0)
+            if total_bytes <= 0 and size_mb:
+                total_bytes = int(size_mb * 1024 * 1024)
+            dl_bytes = 0
+            last_emit = 0.0
             with pbf_path.open("wb") as fh:
                 for chunk in resp.iter_content(chunk_size=1024 * 1024):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise RuntimeError("Cancelled by user")
                     if chunk:
                         fh.write(chunk)
+                        dl_bytes += len(chunk)
+                        now = time.perf_counter()
+                        if progress_cb is not None and (now - last_emit >= 0.4 or dl_bytes >= total_bytes):
+                            last_emit = now
+                            pct = min(99.0, 100.0 * dl_bytes / max(total_bytes, 1)) if total_bytes > 0 else 50.0
+                            mb_done = dl_bytes / (1024.0 * 1024.0)
+                            mb_tot = total_bytes / (1024.0 * 1024.0) if total_bytes > 0 else 0.0
+                            detail = f"{mb_done:.1f} / {mb_tot:.1f} MB" if mb_tot > 0 else f"{mb_done:.1f} MB"
+                            progress_cb("downloading", round(pct, 1), detail)
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("Cancelled by user")
+        if progress_cb is not None:
+            progress_cb("compiling", 0.0, f"Compiling {rec['name']} road graph (Rust)")
 
         staging_dir = shards_dir / f".staging_{safe_id}_{int(time.time())}"
         cmd = [
@@ -355,6 +386,8 @@ def compile_geofabrik_region(
         if out_dir.exists():
             shutil.rmtree(out_dir, ignore_errors=True)
         staging_dir.rename(out_dir)
+        if progress_cb is not None:
+            progress_cb("compiling", 100.0, f"Compiled {rec['name']} (raw PBF deleted)")
 
     return out_dir
 

@@ -1422,7 +1422,7 @@ def _screen_junctions(graph: RoadGraph, motion: dict[str, Any], turn_masks: np.n
                   and dh[int(p[1] / 2)] >= 0.08), None)
     if sharp is not None and sum(abs(t["angle_deg"]) >= 60 for t in motion["detected_turns"]) >= 3:
         quick = probe(sharp, False)
-        if quick and quick["cost"][0] < 0.012:
+        if quick and quick["cost"][0] < 0.006:
             return shortlist(quick)
 
     groups = []
@@ -1430,7 +1430,7 @@ def _screen_junctions(graph: RoadGraph, motion: dict[str, Any], turn_masks: np.n
         group = probe(pivot, True)
         if group:
             groups.append(shortlist(group))
-            if group["cost"][0] < 0.009:
+            if group["cost"][0] < 0.0035:
                 break
     if not groups:
         return None

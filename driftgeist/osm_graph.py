@@ -176,16 +176,16 @@ def geocode_place(query: str, timeout: float = 12.0) -> tuple[float, float, str]
 
 
 def compute_bbox(center_lat: float, center_lon: float, radius_km: float) -> tuple[float, float, float, float]:
-    """Compute ``(south, west, north, east)`` WGS84 bounding box around a center point."""
-    radius_m = float(np.clip(radius_km, 0.5, 25.0)) * 1000.0
+    """Compute ``(south, west, north, east)`` WGS84 bounding box around a center point (uncapped radius)."""
+    radius_m = max(0.25, float(radius_km)) * 1000.0
     dlat = math.degrees(radius_m / EARTH_RADIUS_M)
     cos_lat = max(math.cos(math.radians(center_lat)), 0.05)
     dlon = math.degrees(radius_m / (EARTH_RADIUS_M * cos_lat))
     return (
-        center_lat - dlat,
-        center_lon - dlon,
-        center_lat + dlat,
-        center_lon + dlon,
+        max(-85.0, center_lat - dlat),
+        max(-180.0, center_lon - dlon),
+        min(85.0, center_lat + dlat),
+        min(180.0, center_lon + dlon),
     )
 
 
@@ -1611,17 +1611,54 @@ def load_or_fetch_city_graph(
     cache_dir: Path = DEFAULT_CACHE_DIR,
     force_refresh: bool = False,
 ) -> RoadGraph:
-    """Resolve any place on Earth (or ``lat, lon``), load from cache or fetch via Overpass."""
+    """Resolve any place on Earth (or ``lat, lon``) with uncapped radius, loading from cache,
+    Overpass (<= 25 km), or Rust-sliced Geofabrik PBF (> 25 km) so arbitrarily large radii work reliably."""
     lat, lon, display_name = geocode_place(query)
-    radius_clamped = float(np.clip(radius_km, 0.5, 20.0))
-    cache_key = make_cache_key(lat, lon, radius_clamped)
+    radius_val = max(0.25, float(radius_km))
+    cache_key = make_cache_key(lat, lon, radius_val)
 
     if not force_refresh:
         cached = RoadGraph.load(cache_key, cache_dir=cache_dir)
         if cached is not None:
             return cached
 
-    bbox = compute_bbox(lat, lon, radius_clamped)
+    bbox = compute_bbox(lat, lon, radius_val)
+
+    # For very large manual radii (> 25 km) where Overpass public mirrors time out,
+    # try slicing the exact bbox natively with Rust driftgeist-compile from the covering Geofabrik region.
+    if radius_val > 25.0:
+        try:
+            from driftgeist.geofabrik_catalog import (
+                DEFAULT_SHARDS_DIR,
+                RUST_COMPILER_BIN,
+                compile_geofabrik_region,
+                get_catalog,
+            )
+            if RUST_COMPILER_BIN.exists():
+                cat = get_catalog()
+                tokens = [p.strip() for p in display_name.split(",") if p.strip()]
+                region_rec = None
+                # Search from most specific (state/region) to country
+                for cand_q in reversed(tokens[-3:]):
+                    hits = cat.search(cand_q, limit=3)
+                    if hits:
+                        region_rec = hits[0]
+                        break
+                if region_rec is not None:
+                    shard_out = compile_geofabrik_region(
+                        region_rec["id"],
+                        shards_dir=DEFAULT_SHARDS_DIR,
+                        bbox=bbox,
+                        force_rebuild=True,
+                        max_pbf_mb=4096.0,
+                        custom_shard_id=cache_key,
+                    )
+                    g_shard = RoadGraph.load_shard(shard_out)
+                    g_shard.radius_km = round(radius_val, 2)
+                    return g_shard
+        except Exception as exc:
+            logger.warning("Wide-radius Rust PBF slice fallback to Overpass (%s): %s", display_name, exc)
+
     payload = _fetch_overpass_json(bbox)
     graph = build_road_graph_from_overpass_json(
         payload=payload,
@@ -1630,7 +1667,7 @@ def load_or_fetch_city_graph(
         origin_lat=lat,
         origin_lon=lon,
         bbox=bbox,
-        radius_km=radius_clamped,
+        radius_km=radius_val,
     )
     graph.save(cache_dir=cache_dir)
     return graph

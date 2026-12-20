@@ -283,7 +283,9 @@ def test_wall_width_speed_invariance(tmp_path: Path) -> None:
             writer.write(frame)
         writer.release()
 
-        res = extract_video_motion(vpath, hfov_deg=hfov, target_fps=8.0, inference_mode="live")
+        res = extract_video_motion(
+            vpath, hfov_deg=hfov, target_fps=8.0, inference_mode="live", speed_estimator="ground_plane"
+        )
         mid = (res["timestamps"] >= 0.8) & (res["timestamps"] <= 2.4)
         measured_speeds.append(float(np.median(res["speed_m_s"][mid])))
 

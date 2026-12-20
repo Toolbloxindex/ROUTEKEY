@@ -295,10 +295,10 @@
             </div>
 
             <div class="grid-2x2">
-              <div class="field">
+              <div class="field" title="Offline (recommended): uses the full clip with multi-anchor bidirectional MAP for highest accuracy. Live: strict causal streaming with zero future lookahead.">
                 <label class="field-label" for="inferenceModeSelect">Inference mode</label>
                 <select id="inferenceModeSelect" class="select">
-                  <option value="offline">Offline (Full MAP)</option>
+                  <option value="offline">Offline (Best · Full MAP)</option>
                   <option value="live">Live (Strict Causal)</option>
                   <option value="fixed_lag">Fixed Lag</option>
                 </select>
@@ -369,7 +369,7 @@
                 <span>Reference clips</span>
                 <span class="mono" id="refClipCount">—</span>
               </summary>
-              <p class="hint hint-tight">Local ground-truth set. Click a clip to set clue, driving side and FOV; <b>Run</b> solves it on the active map.</p>
+              <p class="hint hint-tight">Local ground-truth set. <b>Run</b> auto-loads the matching local map if the active map doesn't cover the clip.</p>
               <ul class="ref-list" id="refClipList"></ul>
             </details>
           </div>
