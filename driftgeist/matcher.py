@@ -134,7 +134,7 @@ def build_motion_steps(
         ds_i = v_mid * dt[i] if v_mid >= min_moving_speed else 0.0
         dh_i = w_mid * dt[i] if v_mid >= min_moving_speed * 0.4 else 0.0
 
-        n_sub = max(1, int(math.ceil(ds_i / max(step_arc_m * 0.5, 1.0))))
+        n_sub = max(1, int(math.ceil(ds_i / min(1.0, max(step_arc_m * 0.25, 0.25)))))
         sub_ds = ds_i / n_sub
         sub_dh = dh_i / n_sub
         sub_dt = dt[i] / n_sub
@@ -379,7 +379,8 @@ def _curve_pivots(target, tolerance, offsets, s, h):
                 angle = _wrap_angle_scalar(h[right] - h[left])
                 if abs(angle) < 0.30 or angle * target <= 0.0:
                     continue
-                imbalance = abs(_wrap_angle_scalar(h[p] - h[left] - angle * 0.5))
+                has_both = (s[p] - s[a] >= 0.5 * radius) and (s[b] - s[p] >= 0.5 * radius)
+                imbalance = abs(_wrap_angle_scalar(h[p] - h[left] - angle * 0.5)) if has_both else 0.0
                 err = abs(angle - target) + 0.55 * imbalance
                 if err < best:
                     best, turn = err, angle
@@ -476,6 +477,8 @@ def _enumerate_turn_anchors_numba(
             err_sm = abs(_wrap_angle_scalar(target_turn_rad - turn_smooth))
             best_err = err_imm if err_imm < err_sm else err_sm
             best_turn = turn_imm if err_imm < err_sm else turn_smooth
+            # Heading already traversed up to pos=0.0 on e_out (do NOT double-count future bend inside e_out!)
+            init_turn = turn_imm if err_imm < err_sm else _wrap_angle_scalar(h_out - h_in_back)
 
             if enforce_turn_floor:
                 # Reject straight roads AND opposite-sign turns!
@@ -490,7 +493,7 @@ def _enumerate_turn_anchors_numba(
                 out_in[cnt] = e_in
                 out_e[cnt] = e_out
                 out_pos[cnt] = 0.0
-                out_turn[cnt] = best_turn
+                out_turn[cnt] = init_turn
                 out_score[cnt] = -0.5 * (best_err / sigma_anchor) ** 2
                 cnt += 1
 
@@ -560,7 +563,7 @@ def _score_pre_anchor_numba(
     if k_anchor <= 2 or n_anc == 0:
         return out_ll
 
-    test_scales = np.array((0.58, 0.78, 1.02, 1.32, 1.75, 2.35), dtype=np.float64)
+    test_scales = np.array((0.56, 0.65, 0.75, 0.86, 0.98, 1.12, 1.28, 1.48, 1.75, 2.15), dtype=np.float64)
     sigma_b = 0.38
 
     for idx in range(n_anc):
@@ -1766,7 +1769,11 @@ def _run_single_anchor_beam(
             graph.pts_heading,
             forbidden_packed,
         )
-        anc_score = anc_score + np.float32(0.55) * pre_ll
+        # Normalize greedy 1-best pre-anchor weight by k_anchor so a single noisy early fork
+        # over a 150+ step pre-anchor leg cannot kill the true route on Step 1 before forward
+        # evidence arrives (preserves 0.55 weight for short k_anchor <= 18 legs!).
+        pre_weight = np.float32(min(0.55, 10.0 / float(max(k_anchor, 1))))
+        anc_score = anc_score + pre_weight * pre_ll
 
     n_anc = len(anc_out)
     n_sc = len(scales)
@@ -1783,12 +1790,29 @@ def _run_single_anchor_beam(
         n_anc = len(anc_out)
         n_init = n_anc * n_sc
 
+    if proposals is not None:
+        # Combine fine-resolution scale neighborhood around the coarse walk with a compact
+        # full-range scale backup so a single-scale coarse-walk local minimum (e.g. parallel
+        # grid turn at 0.59x vs true turn at 0.84x) can never lock out the true route!
+        fine_offsets = scales - np.float32(1.0)
+        backup_scales = np.array(
+            (0.55, 0.64, 0.74, 0.84, 0.94, 1.05, 1.18, 1.34, 1.54, 1.80),
+            dtype=np.float32,
+        )
+        n_fine = len(fine_offsets)
+        n_bak = len(backup_scales)
+        n_sc = n_fine + n_bak
+        n_init = n_anc * n_sc
+        b_scale = np.empty(n_init, dtype=np.float32)
+        p_scales = proposals["scale"]
+        for ia in range(n_anc):
+            off = ia * n_sc
+            b_scale[off : off + n_fine] = np.clip(float(p_scales[ia]) + fine_offsets, 0.45, 2.75)
+            b_scale[off + n_fine : off + n_sc] = backup_scales
+    else:
+        b_scale = np.tile(scales, n_anc).astype(np.float32)
     b_edge = np.repeat(anc_out, n_sc).astype(np.int32)
     b_pos = np.repeat(anc_pos, n_sc).astype(np.float32)
-    b_scale = np.tile(scales, n_anc).astype(np.float32)
-    if proposals is not None:
-        # The coarse walk has already fixed a scale neighborhood for each junction.
-        b_scale += np.repeat(proposals["scale"] - 1.0, n_sc)
     b_score = np.repeat(anc_score, n_sc).astype(np.float32)
     b_score -= 0.08 * ((b_scale - 1.0) ** 2)
     b_anc_in = np.repeat(anc_in, n_sc).astype(np.int32)
@@ -2091,6 +2115,7 @@ def match_trajectory_to_osm(
     seed: int = 42,
     junction_proposals: dict[str, Any] | None = None,
     region_num_edges: int | None = None,
+    visual_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Localize a GPS-free trajectory on ``graph`` via Multi-Anchor Bidirectional Beam + Stage 3 MAP."""
     t0 = time.perf_counter()
@@ -2361,6 +2386,16 @@ def match_trajectory_to_osm(
                 }
             )
 
+    if visual_context and not is_causal and refined_entries:
+        from driftgeist.visual_rerank import score_candidate_visual_match
+
+        for r in refined_entries:
+            v_bonus, v_info = score_candidate_visual_match(graph, r["edge_ids"], visual_context)
+            r["geom_score"] = r["score"]
+            r["visual_bonus"] = float(v_bonus)
+            r["visual_info"] = v_info
+            r["score"] = float(r["score"]) + float(v_bonus)
+
     refined_entries.sort(key=lambda r: r["score"], reverse=True)
     if junction_proposals is not None:
         # Multiple scale probes can converge on the same road sequence after
@@ -2476,6 +2511,8 @@ def match_trajectory_to_osm(
                         "end_lat": round(float(end_lat), 6),
                         "end_lon": round(float(end_lon), 6),
                         "street_names": streets[:8],
+                        "visual_bonus": round(float(rep.get("visual_bonus", 0.0)), 2),
+                        "matched_ocr_streets": list((rep.get("visual_info") or {}).get("matched_ocr_streets") or []),
                         "geojson_coords": coords,
                         "timed_points": timed_pts,
                     }
@@ -2567,6 +2604,15 @@ def match_trajectory_to_osm(
         },
         "candidates": candidates,
         "snapshots": snapshots,
+        "visual_rerank": (
+            {
+                "top_road_class": visual_context.get("top_road_class"),
+                "road_class_probs": visual_context.get("road_class_probs") or {},
+                "ocr_tokens": [t.get("raw", t.get("norm")) for t in (visual_context.get("ocr_tokens") or [])[:10]],
+            }
+            if visual_context
+            else None
+        ),
     }
 
 

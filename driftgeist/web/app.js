@@ -158,8 +158,8 @@
   const MODE_SHORT = { offline: "OFFLINE", live: "LIVE", fixed_lag: "FIXED-LAG" };
 
   const ESTIMATOR_LABEL = {
-    neural: "Neural Metric VO (Best)",
-    ground_plane: "Ground Plane (CPU)",
+    neural: "Hybrid Epipolar VO (Best)",
+    ground_plane: "Ground Plane (Fast CPU)",
     fused: "Fused (GP + Depth)",
     depth: "Metric Depth",
   };
@@ -886,23 +886,23 @@
   function applyAccelerator(st) {
     const sys = st.system || {};
     const neural = typeof st.neural_vo_ready === "boolean" ? st.neural_vo_ready : Boolean(sys.neural_vo_ready);
-    let text = "GROUND PLANE · CPU";
+    let text = "HYBRID VO · CPU";
     let gpu = false;
     if (neural && sys.cuda_ready) {
-      text = "NEURAL VO · CUDA";
+      text = "HYBRID VO · CUDA";
       gpu = true;
     } else if (neural && sys.mps_ready) {
-      text = "NEURAL VO · MPS";
+      text = "HYBRID VO · MPS";
       gpu = true;
     }
     dom.accelTag.textContent = text;
     dom.accelTag.classList.toggle("a-gpu", gpu);
     dom.accelTag.classList.toggle("a-cpu", !gpu);
     dom.accelTag.title = [
-      `Visual odometry: ${gpu ? "Neural Metric VO (RAFT + metric depth)" : "Ground Plane fallback on CPU"}`,
+      `Visual odometry: SIFT Epipolar Hybrid VO (${gpu ? "GPU auto-FOV & depth" : "native CPU"})`,
       `CUDA ${sys.cuda_ready ? "ready" : "not available"} · MPS ${sys.mps_ready ? "ready" : "not available"}`,
       sys.gpu ? `GPU  ${sys.gpu}` : null,
-      `Metric depth ${st.depth_gpu_ready ? "ready" : "unavailable"} · StreetCLIP geo-prior ${st.geo_prior_ready ? "ready" : "unavailable"}`,
+      `Metric depth ${st.depth_gpu_ready ? "ready" : "unavailable"} · StreetCLIP ${st.geo_prior_ready ? "ready" : "unavailable"} · OCR ${sys.ocr_ready ? "ready" : "optional"}`,
     ]
       .filter(Boolean)
       .join("\n");
@@ -1764,16 +1764,21 @@
 
     const vm = res.vo_meta || {};
     const v2 = res.vo_v2 || {};
+    const vr = res.visual_rerank || {};
     const ad = res.auto_discovery || null;
+    const fovTag = isNum(vm.hfov_deg)
+      ? `FOV ${fmtFixed(vm.hfov_deg, 1)}°${v2.fov_source && v2.fov_source !== "explicit" ? " auto" : ""}`
+      : null;
     const parts = [
       res.filename || null,
       ad && ad.selected_region_name ? String(ad.selected_region_name) : null,
       isNum(vm.width) && isNum(vm.height) ? `${vm.width}×${vm.height}` : null,
       isNum(vm.sample_fps) ? `${fmtFixed(vm.sample_fps, 1)} fps` : null,
-      isNum(vm.hfov_deg) ? `FOV ${fmtFixed(vm.hfov_deg, 0)}°` : null,
+      fovTag,
       isNum(vm.n_frames) ? `${fmtInt(vm.n_frames)} fr` : null,
       isNum(vm.process_ms) ? `VO ${fmtMs(vm.process_ms)}` : null,
-      v2.speed_estimator ? String(v2.speed_estimator).toUpperCase() : null,
+      v2.flow_backend ? String(v2.flow_backend).replace(/_/g, " ").toUpperCase() : (v2.speed_estimator ? String(v2.speed_estimator).toUpperCase() : null),
+      vr.top_road_class ? `ROAD ${String(vr.top_road_class).toUpperCase()}` : null,
       v2.depth_used ? "DEPTH" : null,
       v2.driving_side_hint ? `DS ${v2.driving_side_hint}` : null,
       vm.roundabout_detected ? `RB ${vm.roundabout_spin || ""}`.trim() : null,
@@ -2881,6 +2886,9 @@
     const tags = [];
     if (sym) tags.push('<span class="tag tag-warn mono">SYM</span>');
     if (isNum(c.corridor_rank)) tags.push(`<span class="tag mono" title="Retrieval corridor rank">C${c.corridor_rank}</span>`);
+    if (Array.isArray(c.matched_ocr_streets) && c.matched_ocr_streets.length) {
+      tags.push(`<span class="tag tag-installed mono" title="Street-sign OCR match: ${escapeHtml(c.matched_ocr_streets.join(', '))}">OCR</span>`);
+    }
     if (typeof c.strict_pass === "boolean") {
       tags.push(c.strict_pass ? '<span class="tag tag-installed mono">PASS</span>' : '<span class="tag tag-bad mono">FAIL</span>');
     }

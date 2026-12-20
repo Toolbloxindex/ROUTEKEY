@@ -1,0 +1,374 @@
+{
+  "clips": [
+    {
+      "drive_id": "2011_09_30_drive_0018",
+      "video_file": "2011_09_30_drive_0018.mp4",
+      "gt_file": "2011_09_30_drive_0018_gt.json",
+      "has_gt": true,
+      "gt_sensors": [
+        "oxts_gps_imu_10hz"
+      ],
+      "source": "KITTI Raw",
+      "license": "CC BY-NC-SA 3.0",
+      "region": "Karlsruhe, Germany",
+      "country": "germany",
+      "continent": "Europe",
+      "driving_side": "RHT",
+      "description": "Blind final KITTI Karlsruhe urban loop 0018",
+      "hfov_deg": 81.846,
+      "hfov_deg_approx": null,
+      "resolution": [
+        640,
+        194
+      ],
+      "fps": 9.599,
+      "nb_frames": 2762,
+      "duration_sec": 287.64,
+      "total_dist_m": 2203.2,
+      "turn_count": 11,
+      "total_abs_yaw_deg": 1231.2,
+      "net_yaw_deg": -2.6,
+      "bbox": [
+        49.048728,
+        8.39291,
+        49.052801,
+        8.399199
+      ],
+      "start_latlon": [
+        49.0495196,
+        8.3965962
+      ],
+      "end_latlon": [
+        49.0528005,
+        8.3956669
+      ],
+      "gt_verified": true,
+      "gt_verification": {
+        "corr_dyaw_dt_vs_wz": 0.9985,
+        "mae_dyaw_dt_vs_wz_rad_s": 0.00459,
+        "median_yaw_vs_vel_deg": 0.219,
+        "mean_speed_vnve_vs_vf_m_s": 0.0002,
+        "max_img_oxts_ts_diff_s": 0.0325,
+        "verified": true,
+        "turn_count": 11,
+        "total_abs_yaw_deg": 1231.2,
+        "net_yaw_deg": -2.6,
+        "turns_deg": [
+          -93.4,
+          84.8,
+          104.6,
+          -82.4,
+          -94.1,
+          -95.9,
+          -77.0,
+          92.8,
+          38.3,
+          85.9,
+          73.5
+        ]
+      },
+      "video_size_bytes": 43446032,
+      "gt_size_bytes": 233852,
+      "total_size_mb": 41.66
+    },
+    {
+      "drive_id": "comma2k19_bf_2018_08_17_s10_11",
+      "video_file": "comma2k19_bf_2018_08_17_s10_11.mp4",
+      "gt_file": "comma2k19_bf_2018_08_17_s10_11_gt.json",
+      "has_gt": true,
+      "gt_sensors": [
+        "gps_imu_20hz"
+      ],
+      "source": "comma2k19",
+      "license": "MIT",
+      "region": "Daly City, CA, USA",
+      "country": "usa",
+      "continent": "North America",
+      "driving_side": "RHT",
+      "description": "Blind final comma2k19 suburban drive s10_11",
+      "hfov_deg": 65.203,
+      "hfov_deg_approx": null,
+      "resolution": [
+        640,
+        480
+      ],
+      "fps": 20.0,
+      "nb_frames": 2400,
+      "duration_sec": 119.95,
+      "total_dist_m": 2721.7,
+      "turn_count": 0,
+      "total_abs_yaw_deg": 92.4,
+      "net_yaw_deg": 8.7,
+      "bbox": [
+        37.670132,
+        -122.471838,
+        37.693603,
+        -122.466876
+      ],
+      "start_latlon": [
+        37.6936026,
+        -122.4705744
+      ],
+      "end_latlon": [
+        37.6701317,
+        -122.4668765
+      ],
+      "gt_verified": true,
+      "gt_verification": {
+        "corr_dyaw_dt_vs_wz": 0.98579,
+        "mae_dyaw_dt_vs_wz_rad_s": 0.00217,
+        "median_yaw_vs_vel_deg": 0.845,
+        "mean_speed_vnve_vs_vf_m_s": 0.0469,
+        "verified": true,
+        "turn_count": 0,
+        "total_abs_yaw_deg": 92.4,
+        "net_yaw_deg": 8.7,
+        "turns_deg": []
+      },
+      "video_size_bytes": 9590489,
+      "gt_size_bytes": 214352,
+      "total_size_mb": 9.35
+    },
+    {
+      "drive_id": "uk_cheshire_125901_004",
+      "video_file": "uk_cheshire_125901_004.mp4",
+      "gt_file": "uk_cheshire_125901_004_gt.json",
+      "has_gt": true,
+      "gt_sensors": [
+        "gps_10hz_nmea"
+      ],
+      "source": "UK-Road-DashCam (aap9002/UK-Road-DashCam)",
+      "license": "MIT",
+      "region": "Cheshire, United Kingdom",
+      "country": "united_kingdom",
+      "continent": "Europe",
+      "driving_side": "LHT",
+      "description": "Blind final UK LHT drive 004",
+      "hfov_deg": null,
+      "hfov_deg_approx": 115.0,
+      "resolution": [
+        640,
+        360
+      ],
+      "fps": 29.97,
+      "nb_frames": 5400,
+      "duration_sec": 180.18,
+      "total_dist_m": 1929.1,
+      "turn_count": 2,
+      "total_abs_yaw_deg": 451.0,
+      "net_yaw_deg": 9.5,
+      "bbox": [
+        53.110807,
+        -2.48212,
+        53.12639,
+        -2.476908
+      ],
+      "start_latlon": [
+        53.1108065,
+        -2.4821197
+      ],
+      "end_latlon": [
+        53.12639,
+        -2.478644
+      ],
+      "gt_verified": true,
+      "gt_verification": {
+        "corr_dyaw_dt_vs_wz": 0.33643,
+        "median_yaw_vs_gps_disp_deg": 0.463,
+        "mean_speed_rmc_vs_gps_disp_m_s": 0.1411,
+        "n_gps_samples": 1801,
+        "gps_time_span_sec": 180.0,
+        "verified": true,
+        "turn_count": 2,
+        "total_abs_yaw_deg": 451.0,
+        "net_yaw_deg": 9.5,
+        "turns_deg": [
+          33.7,
+          -69.0
+        ]
+      },
+      "video_size_bytes": 36596095,
+      "gt_size_bytes": 114934,
+      "total_size_mb": 35.01
+    },
+    {
+      "drive_id": "uk_cheshire_130201_005",
+      "video_file": "uk_cheshire_130201_005.mp4",
+      "gt_file": "uk_cheshire_130201_005_gt.json",
+      "has_gt": true,
+      "gt_sensors": [
+        "gps_10hz_nmea"
+      ],
+      "source": "UK-Road-DashCam (aap9002/UK-Road-DashCam)",
+      "license": "MIT",
+      "region": "Cheshire, United Kingdom",
+      "country": "united_kingdom",
+      "continent": "Europe",
+      "driving_side": "LHT",
+      "description": "Blind final UK LHT drive 005",
+      "hfov_deg": null,
+      "hfov_deg_approx": 115.0,
+      "resolution": [
+        640,
+        360
+      ],
+      "fps": 29.97,
+      "nb_frames": 5400,
+      "duration_sec": 180.18,
+      "total_dist_m": 2818.6,
+      "turn_count": 0,
+      "total_abs_yaw_deg": 246.3,
+      "net_yaw_deg": 22.6,
+      "bbox": [
+        53.12641,
+        -2.478628,
+        53.151258,
+        -2.473637
+      ],
+      "start_latlon": [
+        53.1264097,
+        -2.4786282
+      ],
+      "end_latlon": [
+        53.1512577,
+        -2.4756065
+      ],
+      "gt_verified": true,
+      "gt_verification": {
+        "corr_dyaw_dt_vs_wz": 0.2997,
+        "median_yaw_vs_gps_disp_deg": 0.314,
+        "mean_speed_rmc_vs_gps_disp_m_s": 0.1303,
+        "n_gps_samples": 1801,
+        "gps_time_span_sec": 180.0,
+        "verified": true,
+        "turn_count": 0,
+        "total_abs_yaw_deg": 246.3,
+        "net_yaw_deg": 22.6,
+        "turns_deg": []
+      },
+      "video_size_bytes": 44768719,
+      "gt_size_bytes": 118008,
+      "total_size_mb": 42.81
+    },
+    {
+      "drive_id": "2011_09_26_drive_0087",
+      "video_file": "2011_09_26_drive_0087.mp4",
+      "gt_file": "2011_09_26_drive_0087_gt.json",
+      "has_gt": true,
+      "gt_sensors": [
+        "oxts_gps_imu_10hz"
+      ],
+      "source": "KITTI Raw",
+      "license": "CC BY-NC-SA 3.0",
+      "region": "Karlsruhe, Germany",
+      "country": "germany",
+      "continent": "Europe",
+      "driving_side": "RHT",
+      "description": "Blind final KITTI Karlsruhe urban drive 0087",
+      "hfov_deg": 81.435,
+      "hfov_deg_approx": null,
+      "resolution": [
+        640,
+        194
+      ],
+      "fps": 9.657,
+      "nb_frames": 729,
+      "duration_sec": 75.39,
+      "total_dist_m": 286.8,
+      "turn_count": 0,
+      "total_abs_yaw_deg": 146.7,
+      "net_yaw_deg": -24.6,
+      "bbox": [
+        48.996999,
+        8.481943,
+        48.99915,
+        8.483985
+      ],
+      "start_latlon": [
+        48.9969994,
+        8.4819426
+      ],
+      "end_latlon": [
+        48.9991499,
+        8.4839851
+      ],
+      "gt_verified": true,
+      "gt_verification": {
+        "corr_dyaw_dt_vs_wz": 0.99441,
+        "mae_dyaw_dt_vs_wz_rad_s": 0.00408,
+        "median_yaw_vs_vel_deg": 0.729,
+        "mean_speed_vnve_vs_vf_m_s": 0.0006,
+        "max_img_oxts_ts_diff_s": 0.026,
+        "verified": true,
+        "turn_count": 0,
+        "total_abs_yaw_deg": 146.7,
+        "net_yaw_deg": -24.6,
+        "turns_deg": []
+      },
+      "video_size_bytes": 13926692,
+      "gt_size_bytes": 61549,
+      "total_size_mb": 13.34
+    },
+    {
+      "drive_id": "comma2k19_bf_2018_08_17_1455_s1_2",
+      "video_file": "comma2k19_bf_2018_08_17_1455_s1_2.mp4",
+      "gt_file": "comma2k19_bf_2018_08_17_1455_s1_2_gt.json",
+      "has_gt": true,
+      "gt_sensors": [
+        "gps_imu_20hz"
+      ],
+      "source": "comma2k19",
+      "license": "MIT",
+      "region": "San Francisco Bay Area, CA, USA",
+      "country": "usa",
+      "continent": "North America",
+      "driving_side": "RHT",
+      "description": "Blind final comma2k19 drive [1, 2]",
+      "hfov_deg": 65.203,
+      "hfov_deg_approx": null,
+      "resolution": [
+        640,
+        480
+      ],
+      "fps": 20.0,
+      "nb_frames": 2400,
+      "duration_sec": 119.95,
+      "total_dist_m": 682.1,
+      "turn_count": 2,
+      "total_abs_yaw_deg": 235.6,
+      "net_yaw_deg": -48.3,
+      "bbox": [
+        37.670749,
+        -122.465367,
+        37.674993,
+        -122.460861
+      ],
+      "start_latlon": [
+        37.6749928,
+        -122.4608614
+      ],
+      "end_latlon": [
+        37.6707774,
+        -122.4653665
+      ],
+      "gt_verified": true,
+      "gt_verification": {
+        "corr_dyaw_dt_vs_wz": 0.9994,
+        "mae_dyaw_dt_vs_wz_rad_s": 0.00216,
+        "median_yaw_vs_vel_deg": 1.22,
+        "mean_speed_vnve_vs_vf_m_s": 0.011,
+        "verified": true,
+        "turn_count": 2,
+        "total_abs_yaw_deg": 235.6,
+        "net_yaw_deg": -48.3,
+        "turns_deg": [
+          36.1,
+          -30.8
+        ]
+      },
+      "video_size_bytes": 10698580,
+      "gt_size_bytes": 208849,
+      "total_size_mb": 10.4
+    }
+  ]
+}

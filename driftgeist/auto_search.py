@@ -212,7 +212,7 @@ def run_auto_discovery_sync(
             "vo_progress",
             {
                 "stage": "extracting_vo",
-                "message": "Extracting motion telemetry with Neural Metric VO (RAFT-Large + Depth-Anything-V2)...",
+                "message": "Extracting motion telemetry with Hybrid Epipolar VO (v4)...",
             },
         )
         t_vo0 = time.perf_counter()
@@ -278,6 +278,17 @@ def run_auto_discovery_sync(
             region_hint=region_hint or None,
             shards_dir=shards_dir,
         )
+        visual_context: dict[str, Any] | None = None
+        if str(inference_mode).strip().lower() != "live":
+            try:
+                from driftgeist.visual_rerank import extract_visual_context
+
+                visual_context = extract_visual_context(
+                    video_path,
+                    max_duration_sec=float(max(10.0, min(300.0, max_duration_sec))),
+                )
+            except Exception as exc:
+                logger.debug("Auto-search visual rerank extraction skipped: %s", exc)
     finally:
         if delete_raw_after and video_path.exists():
             video_path.unlink(missing_ok=True)
@@ -449,6 +460,7 @@ def run_auto_discovery_sync(
                 driving_side_hint=r_ds,
                 top_k=5,
                 seed=42,
+                visual_context=visual_context,
             )
             regions_searched += 1
             reg_ms = round((time.perf_counter() - t_reg0) * 1000.0, 1)

@@ -264,8 +264,8 @@
             <div class="field field-inline" title="Visual odometry engine used to recover metric speed and yaw rate from the clip.">
               <label class="field-label" for="speedEstimatorSelect">VO engine</label>
               <select id="speedEstimatorSelect" class="select">
-                <option value="neural" selected>Neural Metric VO (Best)</option>
-                <option value="ground_plane">Ground Plane (CPU)</option>
+                <option value="neural" selected>Hybrid Epipolar VO (Best)</option>
+                <option value="ground_plane">Ground Plane (Fast CPU)</option>
                 <option value="fused">Fused (GP + Depth)</option>
                 <option value="depth">Metric Depth</option>
               </select>
@@ -273,7 +273,7 @@
             <div class="field field-half">
               <label class="field-label" for="fovSelect">Camera FOV</label>
               <select id="fovSelect" class="select mono-num">
-                <option value="auto" selected>Auto (82°)</option>
+                <option value="auto" selected>Auto (Zero-Shot)</option>
               </select>
             </div>
             <div class="field field-half">

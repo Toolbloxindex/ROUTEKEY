@@ -1411,8 +1411,10 @@ def _screen_junctions(graph: RoadGraph, motion: dict[str, Any], turn_masks: np.n
                 return fine
         return coarse
 
+    shortlist_cap = 96 if graph.num_edges >= 500_000 else 48
+
     def shortlist(group):
-        return {key: value[:48] if isinstance(value, np.ndarray) else value
+        return {key: value[:shortlist_cap] if isinstance(value, np.ndarray) else value
                 for key, value in group.items() if key != "points"}
 
     # Fast path for clear, sharp intersections. If uncertain, compare several

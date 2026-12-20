@@ -115,7 +115,7 @@ def configure_startup(city: str | None = None, radius_km: float = 3.0) -> None:
 
 def _format_fov_label(key: str, hfov_deg: float | None) -> str:
     if key.lower() == "auto":
-        return "Auto (82°)" if hfov_deg is None else f"Auto ({hfov_deg:.0f}°)"
+        return "Auto (Zero-Shot)"
     base = key.replace("_", " ").replace("-", " ").title()
     return f"{base} ({hfov_deg:.0f}°)" if hfov_deg is not None else base
 
@@ -170,6 +170,13 @@ def _get_system_info() -> dict[str, Any]:
     except Exception:
         pass
 
+    ocr_ready = False
+    try:
+        import rapidocr_onnxruntime  # noqa: F401
+        ocr_ready = True
+    except Exception:
+        pass
+
     return {
         "chip": gpu_name or chip,
         "cpu": chip,
@@ -177,8 +184,9 @@ def _get_system_info() -> dict[str, Any]:
         "cuda_ready": cuda_ready,
         "mps_ready": mps_ready,
         "depth_ready": bool((cuda_ready or mps_ready) and depth_deps),
-        "neural_vo_ready": bool((cuda_ready or mps_ready) and depth_deps and tv_deps),
+        "neural_vo_ready": True,
         "geo_prior_ready": bool(depth_deps),
+        "ocr_ready": bool(ocr_ready),
         "arch": platform.machine(),
         "cores": os.cpu_count() or 1,
         "os": platform.system(),
@@ -264,6 +272,7 @@ def _match_on_graph_smart(
     driving_side_hint: str | None = None,
     top_k: int = 5,
     seed: int = 42,
+    visual_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run a city beam directly or seed a joint beam from country-wide retrieval."""
     if graph.num_edges <= LARGE_GRAPH_EDGE_THRESHOLD:
@@ -278,6 +287,7 @@ def _match_on_graph_smart(
             inference_mode=inference_mode,
             top_k=top_k,
             seed=seed,
+            visual_context=visual_context,
         )
         res["retrieval_meta"] = {"used_3channel": False, "corridors_searched": 1, "graph_edges": graph.num_edges}
         return res
@@ -366,6 +376,7 @@ def _match_on_graph_smart(
         beam_width=6000 if proposals else 10000, max_anchors=3 if proposals else 2,
         use_road_width_prior=use_road_width_prior, inference_mode=inference_mode,
         top_k=top_k, seed=seed, junction_proposals=proposals, region_num_edges=graph.num_edges,
+        visual_context=visual_context,
     )
     for cand in result["candidates"]:
         if proposals is None:
@@ -773,6 +784,18 @@ def _run_locate_video_sync(
             served_path = job_dir / "preview.mp4"
             shutil.copyfile(input_path, served_path)
             served_path = _ensure_h264_mp4(served_path)
+
+        visual_context: dict[str, Any] | None = None
+        if str(inference_mode).strip().lower() != "live":
+            try:
+                from driftgeist.visual_rerank import extract_visual_context
+
+                visual_context = extract_visual_context(
+                    input_path,
+                    max_duration_sec=float(np.clip(max_duration_sec, 10.0, 300.0)),
+                )
+            except Exception as exc:
+                logger.debug("Visual rerank extraction skipped: %s", exc)
     finally:
         # Remove raw upload after clean preview transcode so disk cache stays compact
         if delete_raw_after and input_path.exists():
@@ -794,6 +817,7 @@ def _run_locate_video_sync(
         driving_side_hint=ds_clue or None,
         top_k=5,
         seed=42,
+        visual_context=visual_context,
     )
 
     return (
@@ -1115,7 +1139,8 @@ async def api_benchmark_run_sample(req: RunSampleRequest) -> dict[str, Any]:
         ds_clue = str(clip["driving_side"])
     hfov_override = None
     if req.fov_preset.strip().lower() == "auto":
-        raw_fov = clip.get("hfov_deg") or clip.get("hfov_deg_approx")
+        # Only pass true calibrated intrinsics (never rough diagonal/approx specs like 115 deg)
+        raw_fov = clip.get("hfov_deg")
         if raw_fov is not None:
             hfov_override = float(raw_fov)
 

@@ -1,0 +1,373 @@
+{
+  "clips": [
+    {
+      "drive_id": "2011_09_30_drive_0020",
+      "video_file": "2011_09_30_drive_0020.mp4",
+      "gt_file": "2011_09_30_drive_0020_gt.json",
+      "has_gt": true,
+      "gt_sensors": [
+        "oxts_gps_imu_10hz"
+      ],
+      "source": "KITTI Raw",
+      "license": "CC BY-NC-SA 3.0",
+      "region": "Karlsruhe, Germany",
+      "country": "germany",
+      "continent": "Europe",
+      "driving_side": "RHT",
+      "description": "Held-out KITTI urban/suburban drive 0020",
+      "hfov_deg": 81.846,
+      "hfov_deg_approx": null,
+      "resolution": [
+        640,
+        194
+      ],
+      "fps": 9.624,
+      "nb_frames": 1104,
+      "duration_sec": 114.61,
+      "total_dist_m": 1230.1,
+      "turn_count": 2,
+      "total_abs_yaw_deg": 442.0,
+      "net_yaw_deg": 360.3,
+      "bbox": [
+        49.053093,
+        8.393106,
+        49.053617,
+        8.399366
+      ],
+      "start_latlon": [
+        49.053493,
+        8.39722
+      ],
+      "end_latlon": [
+        49.0532472,
+        8.393106
+      ],
+      "gt_verified": true,
+      "gt_verification": {
+        "corr_dyaw_dt_vs_wz": 0.99921,
+        "mae_dyaw_dt_vs_wz_rad_s": 0.00339,
+        "median_yaw_vs_vel_deg": 0.149,
+        "mean_speed_vnve_vs_vf_m_s": 0.0002,
+        "max_img_oxts_ts_diff_s": 0.1444,
+        "verified": true,
+        "turn_count": 2,
+        "total_abs_yaw_deg": 442.0,
+        "net_yaw_deg": 360.3,
+        "turns_deg": [
+          183.0,
+          178.9
+        ]
+      },
+      "video_size_bytes": 18172465,
+      "gt_size_bytes": 94006,
+      "total_size_mb": 17.42
+    },
+    {
+      "drive_id": "2011_09_26_drive_0101",
+      "video_file": "2011_09_26_drive_0101.mp4",
+      "gt_file": "2011_09_26_drive_0101_gt.json",
+      "has_gt": true,
+      "gt_sensors": [
+        "oxts_gps_imu_10hz"
+      ],
+      "source": "KITTI Raw",
+      "license": "CC BY-NC-SA 3.0",
+      "region": "Karlsruhe, Germany",
+      "country": "germany",
+      "continent": "Europe",
+      "driving_side": "RHT",
+      "description": "Held-out KITTI drive 0101",
+      "hfov_deg": 81.435,
+      "hfov_deg_approx": null,
+      "resolution": [
+        640,
+        194
+      ],
+      "fps": 9.677,
+      "nb_frames": 936,
+      "duration_sec": 96.63,
+      "total_dist_m": 1295.2,
+      "turn_count": 1,
+      "total_abs_yaw_deg": 81.3,
+      "net_yaw_deg": -45.3,
+      "bbox": [
+        49.001295,
+        8.442664,
+        49.004389,
+        8.459728
+      ],
+      "start_latlon": [
+        49.0012948,
+        8.4597241
+      ],
+      "end_latlon": [
+        49.0043887,
+        8.442664
+      ],
+      "gt_verified": true,
+      "gt_verification": {
+        "corr_dyaw_dt_vs_wz": 0.99894,
+        "mae_dyaw_dt_vs_wz_rad_s": 0.00154,
+        "median_yaw_vs_vel_deg": 0.197,
+        "mean_speed_vnve_vs_vf_m_s": 0.0001,
+        "max_img_oxts_ts_diff_s": 0.0092,
+        "verified": true,
+        "turn_count": 1,
+        "total_abs_yaw_deg": 81.3,
+        "net_yaw_deg": -45.3,
+        "turns_deg": [
+          -44.4
+        ]
+      },
+      "video_size_bytes": 13678413,
+      "gt_size_bytes": 79352,
+      "total_size_mb": 13.12
+    },
+    {
+      "drive_id": "comma2k19_ho_2018_07_29_s27_28",
+      "video_file": "comma2k19_ho_2018_07_29_s27_28.mp4",
+      "gt_file": "comma2k19_ho_2018_07_29_s27_28_gt.json",
+      "has_gt": true,
+      "gt_sensors": [
+        "gps_imu_20hz"
+      ],
+      "source": "comma2k19",
+      "license": "MIT",
+      "region": "San Francisco Bay Area, CA, USA",
+      "country": "usa",
+      "continent": "North America",
+      "driving_side": "RHT",
+      "description": "Held-out comma2k19 drive A",
+      "hfov_deg": 65.203,
+      "hfov_deg_approx": null,
+      "resolution": [
+        640,
+        480
+      ],
+      "fps": 20.0,
+      "nb_frames": 2400,
+      "duration_sec": 119.95,
+      "total_dist_m": 1853.6,
+      "turn_count": 2,
+      "total_abs_yaw_deg": 245.4,
+      "net_yaw_deg": 73.9,
+      "bbox": [
+        37.670608,
+        -122.478108,
+        37.685038,
+        -122.47069
+      ],
+      "start_latlon": [
+        37.6706081,
+        -122.4781077
+      ],
+      "end_latlon": [
+        37.6850372,
+        -122.4707338
+      ],
+      "gt_verified": true,
+      "gt_verification": {
+        "corr_dyaw_dt_vs_wz": 0.9984,
+        "mae_dyaw_dt_vs_wz_rad_s": 0.00316,
+        "median_yaw_vs_vel_deg": 0.898,
+        "mean_speed_vnve_vs_vf_m_s": 0.0227,
+        "verified": true,
+        "turn_count": 2,
+        "total_abs_yaw_deg": 245.4,
+        "net_yaw_deg": 73.9,
+        "turns_deg": [
+          -65.4,
+          66.5
+        ]
+      },
+      "video_size_bytes": 10838145,
+      "gt_size_bytes": 209807,
+      "total_size_mb": 10.54
+    },
+    {
+      "drive_id": "comma2k19_ho_2018_08_02_s29_30",
+      "video_file": "comma2k19_ho_2018_08_02_s29_30.mp4",
+      "gt_file": "comma2k19_ho_2018_08_02_s29_30_gt.json",
+      "has_gt": true,
+      "gt_sensors": [
+        "gps_imu_20hz"
+      ],
+      "source": "comma2k19",
+      "license": "MIT",
+      "region": "San Francisco Bay Area, CA, USA",
+      "country": "usa",
+      "continent": "North America",
+      "driving_side": "RHT",
+      "description": "Held-out comma2k19 drive B",
+      "hfov_deg": 65.203,
+      "hfov_deg_approx": null,
+      "resolution": [
+        640,
+        480
+      ],
+      "fps": 20.0,
+      "nb_frames": 2400,
+      "duration_sec": 119.95,
+      "total_dist_m": 3594.8,
+      "turn_count": 0,
+      "total_abs_yaw_deg": 96.0,
+      "net_yaw_deg": -40.4,
+      "bbox": [
+        37.582177,
+        -122.427989,
+        37.607728,
+        -122.404519
+      ],
+      "start_latlon": [
+        37.5821769,
+        -122.4045191
+      ],
+      "end_latlon": [
+        37.6077278,
+        -122.4278339
+      ],
+      "gt_verified": true,
+      "gt_verification": {
+        "corr_dyaw_dt_vs_wz": 0.99439,
+        "mae_dyaw_dt_vs_wz_rad_s": 0.00629,
+        "median_yaw_vs_vel_deg": 0.871,
+        "mean_speed_vnve_vs_vf_m_s": 0.0564,
+        "verified": true,
+        "turn_count": 0,
+        "total_abs_yaw_deg": 96.0,
+        "net_yaw_deg": -40.4,
+        "turns_deg": []
+      },
+      "video_size_bytes": 13287494,
+      "gt_size_bytes": 214312,
+      "total_size_mb": 12.88
+    },
+    {
+      "drive_id": "uk_cheshire_125601_003",
+      "video_file": "uk_cheshire_125601_003.mp4",
+      "gt_file": "uk_cheshire_125601_003_gt.json",
+      "has_gt": true,
+      "gt_sensors": [
+        "gps_10hz_nmea"
+      ],
+      "source": "UK-Road-DashCam (aap9002/UK-Road-DashCam)",
+      "license": "MIT",
+      "region": "Cheshire, United Kingdom",
+      "country": "united_kingdom",
+      "continent": "Europe",
+      "driving_side": "LHT",
+      "description": "Held-out UK LHT dashcam 003",
+      "hfov_deg": null,
+      "hfov_deg_approx": 115.0,
+      "resolution": [
+        640,
+        360
+      ],
+      "fps": 29.97,
+      "nb_frames": 5400,
+      "duration_sec": 180.18,
+      "total_dist_m": 2261.9,
+      "turn_count": 3,
+      "total_abs_yaw_deg": 674.0,
+      "net_yaw_deg": -102.8,
+      "bbox": [
+        53.091634,
+        -2.48854,
+        53.110791,
+        -2.482138
+      ],
+      "start_latlon": [
+        53.091634,
+        -2.4877613
+      ],
+      "end_latlon": [
+        53.1107915,
+        -2.4821383
+      ],
+      "gt_verified": true,
+      "gt_verification": {
+        "corr_dyaw_dt_vs_wz": 0.52783,
+        "median_yaw_vs_gps_disp_deg": 0.679,
+        "mean_speed_rmc_vs_gps_disp_m_s": 0.1716,
+        "n_gps_samples": 1801,
+        "gps_time_span_sec": 180.0,
+        "verified": true,
+        "turn_count": 3,
+        "total_abs_yaw_deg": 674.0,
+        "net_yaw_deg": -102.8,
+        "turns_deg": [
+          -101.8,
+          58.3,
+          -73.8
+        ]
+      },
+      "video_size_bytes": 51596115,
+      "gt_size_bytes": 117223,
+      "total_size_mb": 49.32
+    },
+    {
+      "drive_id": "uk_cheshire_131102_008",
+      "video_file": "uk_cheshire_131102_008.mp4",
+      "gt_file": "uk_cheshire_131102_008_gt.json",
+      "has_gt": true,
+      "gt_sensors": [
+        "gps_10hz_nmea"
+      ],
+      "source": "UK-Road-DashCam (aap9002/UK-Road-DashCam)",
+      "license": "MIT",
+      "region": "Cheshire, United Kingdom",
+      "country": "united_kingdom",
+      "continent": "Europe",
+      "driving_side": "LHT",
+      "description": "Held-out UK LHT dashcam 008",
+      "hfov_deg": null,
+      "hfov_deg_approx": 115.0,
+      "resolution": [
+        640,
+        360
+      ],
+      "fps": 29.97,
+      "nb_frames": 5400,
+      "duration_sec": 180.18,
+      "total_dist_m": 1969.4,
+      "turn_count": 4,
+      "total_abs_yaw_deg": 760.7,
+      "net_yaw_deg": 70.7,
+      "bbox": [
+        53.192765,
+        -2.459292,
+        53.208782,
+        -2.451948
+      ],
+      "start_latlon": [
+        53.1927645,
+        -2.4523982
+      ],
+      "end_latlon": [
+        53.2087817,
+        -2.4592917
+      ],
+      "gt_verified": true,
+      "gt_verification": {
+        "corr_dyaw_dt_vs_wz": 0.34865,
+        "median_yaw_vs_gps_disp_deg": 0.61,
+        "mean_speed_rmc_vs_gps_disp_m_s": 0.181,
+        "n_gps_samples": 1801,
+        "gps_time_span_sec": 180.0,
+        "verified": true,
+        "turn_count": 4,
+        "total_abs_yaw_deg": 760.7,
+        "net_yaw_deg": 70.7,
+        "turns_deg": [
+          83.1,
+          -57.1,
+          45.6,
+          30.8
+        ]
+      },
+      "video_size_bytes": 42662427,
+      "gt_size_bytes": 115264,
+      "total_size_mb": 40.8
+    }
+  ]
+}
