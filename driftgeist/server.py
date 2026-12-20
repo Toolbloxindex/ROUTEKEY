@@ -92,6 +92,7 @@ PRESET_CITIES: list[str] = [
 ]
 
 JOB_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{4,64}$")
+MAP_KEY_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,160}$")
 ALLOWED_VIDEO_EXTS = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}
 
 
@@ -193,13 +194,14 @@ def _get_system_info() -> dict[str, Any]:
     }
 
 
-def _scan_cached_maps(cache_dir: Path = MAPS_CACHE_DIR) -> list[dict[str, Any]]:
-    if not cache_dir.exists():
+def _scan_cached_maps(cache_dir: Path | None = None) -> list[dict[str, Any]]:
+    target_dir = cache_dir if cache_dir is not None else MAPS_CACHE_DIR
+    if not target_dir.exists():
         return []
     entries: list[tuple[float, dict[str, Any]]] = []
-    for meta_path in cache_dir.glob("*.meta.json"):
+    for meta_path in target_dir.glob("*.meta.json"):
         cache_key = meta_path.name[: -len(".meta.json")]
-        npz_path = cache_dir / f"{cache_key}.npz"
+        npz_path = target_dir / f"{cache_key}.npz"
         if not npz_path.exists():
             continue
         try:
@@ -479,6 +481,11 @@ class MapLoadRequest(BaseModel):
     force_refresh: bool = False
 
 
+class MapDeleteRequest(BaseModel):
+    key: str = Field(..., min_length=1, max_length=160)
+    kind: str = Field(default="auto", description="'auto' | 'city' | 'shard'")
+
+
 class StressTestRequest(BaseModel):
     scale_error: float = Field(default=1.15, ge=0.55, le=1.80)
     yaw_noise_deg: float = Field(default=4.0, ge=0.0, le=20.0)
@@ -633,6 +640,141 @@ async def api_map_load(req: MapLoadRequest) -> dict[str, Any]:
     return {
         **summary,
         "map_summary": summary,
+        "cached_maps": _scan_cached_maps(),
+        "compiled_shards": storage["shards"],
+        "storage": {k: v for k, v in storage.items() if k != "shards"},
+    }
+
+
+def _path_size_bytes(path: Path) -> int:
+    if not path.exists():
+        return 0
+    if path.is_file():
+        try:
+            return path.stat().st_size
+        except OSError:
+            return 0
+    total = 0
+    for f in path.rglob("*"):
+        if f.is_file():
+            try:
+                total += f.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def _delete_installed_map_sync(
+    key: str,
+    kind: str,
+    maps_dir: Path,
+    shards_dir: Path,
+    indices_dir: Path,
+) -> dict[str, Any]:
+    raw_key = str(key or "").strip()
+    if not raw_key or ".." in raw_key or not MAP_KEY_RE.match(raw_key):
+        raise ValueError(f"Invalid map key: {raw_key!r}")
+
+    req_kind = str(kind or "auto").strip().lower()
+    if req_kind not in ("auto", "city", "shard"):
+        raise ValueError(f"Invalid map kind: {req_kind!r}")
+
+    idx_root = indices_dir.resolve()
+    freed_bytes = 0
+
+    def _remove_index_files(cache_key: str) -> int:
+        removed_b = 0
+        if not indices_dir.exists():
+            return 0
+        for suffix in (".dgidx.npz", ".dgidx.tmp.npz"):
+            idx_p = (indices_dir / f"{cache_key}{suffix}").resolve()
+            if idx_p.is_relative_to(idx_root) and idx_p.is_file():
+                removed_b += _path_size_bytes(idx_p)
+                idx_p.unlink(missing_ok=True)
+        return removed_b
+
+    shard_candidate = raw_key[len("shard_"):] if raw_key.startswith("shard_") else raw_key
+    is_shard = req_kind == "shard" or (
+        req_kind == "auto"
+        and (raw_key.startswith("shard_") or (shards_dir / shard_candidate).is_dir())
+    )
+
+    if is_shard:
+        if not shard_candidate or ".." in shard_candidate or not MAP_KEY_RE.match(shard_candidate):
+            raise ValueError(f"Invalid shard id: {raw_key!r}")
+        shards_root = shards_dir.resolve()
+        shard_dir = (shards_dir / shard_candidate).resolve()
+        if not shard_dir.is_relative_to(shards_root) or shard_dir == shards_root:
+            raise ValueError(f"Invalid shard path: {raw_key!r}")
+        if not shard_dir.is_dir():
+            raise FileNotFoundError(f"Installed shard '{shard_candidate}' not found.")
+        freed_bytes += _path_size_bytes(shard_dir)
+        shutil.rmtree(shard_dir)
+        full_key = f"shard_{shard_candidate}"
+        freed_bytes += _remove_index_files(full_key)
+        return {
+            "deleted_kind": "shard",
+            "deleted_key": full_key,
+            "shard_id": shard_candidate,
+            "freed_mb": round(freed_bytes / (1024.0 * 1024.0), 2),
+        }
+
+    maps_root = maps_dir.resolve()
+    meta_p = (maps_dir / f"{raw_key}.meta.json").resolve()
+    npz_p = (maps_dir / f"{raw_key}.npz").resolve()
+    if not meta_p.is_relative_to(maps_root) or not npz_p.is_relative_to(maps_root):
+        raise ValueError(f"Invalid map path: {raw_key!r}")
+    if not meta_p.exists() and not npz_p.exists():
+        raise FileNotFoundError(f"Installed map '{raw_key}' not found.")
+    freed_bytes += _path_size_bytes(meta_p) + _path_size_bytes(npz_p)
+    meta_p.unlink(missing_ok=True)
+    npz_p.unlink(missing_ok=True)
+    freed_bytes += _remove_index_files(raw_key)
+    return {
+        "deleted_kind": "city",
+        "deleted_key": raw_key,
+        "shard_id": None,
+        "freed_mb": round(freed_bytes / (1024.0 * 1024.0), 2),
+    }
+
+
+@app.post("/api/map/delete")
+async def api_map_delete(req: MapDeleteRequest) -> dict[str, Any]:
+    async with state.map_lock:
+        try:
+            res = await asyncio.to_thread(
+                _delete_installed_map_sync,
+                req.key,
+                req.kind,
+                MAPS_CACHE_DIR,
+                SHARDS_CACHE_DIR,
+                INDEX_CACHE_DIR,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("Failed to delete map key=%r kind=%r", req.key, req.kind)
+            raise HTTPException(status_code=500, detail=f"Failed to delete map: {exc}") from exc
+
+        active_cleared = False
+        if state.active_graph is not None:
+            ak = state.active_graph.cache_key
+            if ak in (res["deleted_key"], req.key.strip()) or (
+                res["shard_id"] and ak in (res["shard_id"], f"shard_{res['shard_id']}")
+            ):
+                state.active_graph = None
+                state.active_index = None
+                active_cleared = True
+
+    storage = get_storage_summary(MAPS_CACHE_DIR, SHARDS_CACHE_DIR, JOBS_CACHE_DIR)
+    return {
+        "deleted_key": res["deleted_key"],
+        "deleted_kind": res["deleted_kind"],
+        "freed_mb": res["freed_mb"],
+        "active_cleared": active_cleared,
+        "map_summary": state.active_graph.summary() if state.active_graph is not None else None,
         "cached_maps": _scan_cached_maps(),
         "compiled_shards": storage["shards"],
         "storage": {k: v for k, v in storage.items() if k != "shards"},

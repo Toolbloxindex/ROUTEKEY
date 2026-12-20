@@ -282,3 +282,84 @@ def test_run_sample_auto_loads_matching_map(tmp_path: Path, monkeypatch) -> None
     assert r2.status_code == 200
     assert r2.json()["auto_loaded_map"] is False
     assert len(loaded_queries) == 1
+
+
+def test_delete_individual_city_map_and_shard(tmp_path: Path, monkeypatch) -> None:
+    """POST /api/map/delete removes a single city map or shard + its index and clears active state if matched."""
+    maps_dir = tmp_path / "maps"
+    shards_dir = tmp_path / "shards"
+    indices_dir = tmp_path / "indices"
+    jobs_dir = tmp_path / "jobs"
+    for d in (maps_dir, shards_dir, indices_dir, jobs_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(server, "MAPS_CACHE_DIR", maps_dir)
+    monkeypatch.setattr(server, "SHARDS_CACHE_DIR", shards_dir)
+    monkeypatch.setattr(server, "INDEX_CACHE_DIR", indices_dir)
+    monkeypatch.setattr(server, "JOBS_CACHE_DIR", jobs_dir)
+
+    # Create two cached city maps + index for map A
+    g_a = build_road_graph_from_overpass_json(
+        _make_synthetic_overpass_city(), "Lisbon", "osm_aaaa1111_3.0km", 38.7223, -9.1393,
+        (38.71, -9.15, 38.74, -9.12), 3.0,
+    )
+    g_a.save(maps_dir)
+    (indices_dir / "osm_aaaa1111_3.0km.dgidx.npz").write_bytes(b"IDX" * 1024)
+
+    g_b = build_road_graph_from_overpass_json(
+        _make_synthetic_overpass_city(), "Tokyo", "osm_bbbb2222_3.0km", 35.6762, 139.6503,
+        (35.66, 139.64, 35.69, 139.66), 3.0,
+    )
+    g_b.save(maps_dir)
+
+    # Create one compiled shard + index
+    sh_dir = shards_dir / "test-region"
+    sh_dir.mkdir()
+    (sh_dir / "manifest.json").write_text(
+        json.dumps({"name": "Test Region", "num_edges": 100, "total_road_km": 12.3}),
+        encoding="utf-8",
+    )
+    (sh_dir / "edge_u.i32").write_bytes(b"\x00" * 4096)
+    (indices_dir / "shard_test-region.dgidx.npz").write_bytes(b"SHIDX" * 1024)
+
+    server.state.active_graph = g_a
+    server.state.active_index = object()
+
+    client = TestClient(server.app)
+
+    # 1. Path traversal / invalid key must be rejected with 400
+    for bad_key in ("../maps", "a/b", "foo\\bar"):
+        r_bad = client.post("/api/map/delete", json={"key": bad_key, "kind": "auto"})
+        assert r_bad.status_code == 400, f"Expected 400 for {bad_key!r}, got {r_bad.status_code}"
+
+    # 2. Deleting non-existent map returns 404
+    r_miss = client.post("/api/map/delete", json={"key": "osm_doesnotexist_3.0km", "kind": "city"})
+    assert r_miss.status_code == 404
+
+    # 3. Deleting the active city map removes its files + index, clears active_graph, and leaves map B intact
+    r_del_a = client.post("/api/map/delete", json={"key": "osm_aaaa1111_3.0km", "kind": "city"})
+    assert r_del_a.status_code == 200, r_del_a.text
+    body_a = r_del_a.json()
+    assert body_a["deleted_kind"] == "city"
+    assert body_a["deleted_key"] == "osm_aaaa1111_3.0km"
+    assert body_a["active_cleared"] is True
+    assert body_a["map_summary"] is None
+    assert server.state.active_graph is None
+    assert server.state.active_index is None
+    assert not (maps_dir / "osm_aaaa1111_3.0km.meta.json").exists()
+    assert not (maps_dir / "osm_aaaa1111_3.0km.npz").exists()
+    assert not (indices_dir / "osm_aaaa1111_3.0km.dgidx.npz").exists()
+    assert [m["cache_key"] for m in body_a["cached_maps"]] == ["osm_bbbb2222_3.0km"]
+    assert len(body_a["compiled_shards"]) == 1
+
+    # 4. Deleting the compiled shard removes its directory + index without touching map B
+    r_del_sh = client.post("/api/map/delete", json={"key": "shard_test-region", "kind": "shard"})
+    assert r_del_sh.status_code == 200, r_del_sh.text
+    body_sh = r_del_sh.json()
+    assert body_sh["deleted_kind"] == "shard"
+    assert body_sh["deleted_key"] == "shard_test-region"
+    assert body_sh["active_cleared"] is False
+    assert not sh_dir.exists()
+    assert not (indices_dir / "shard_test-region.dgidx.npz").exists()
+    assert body_sh["compiled_shards"] == []
+    assert [m["cache_key"] for m in body_sh["cached_maps"]] == ["osm_bbbb2222_3.0km"]

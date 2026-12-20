@@ -11,6 +11,7 @@
      POST /api/auto-locate/{job_id}/cancel  cancel a running discovery job
      GET  /api/clues/search               geocode + Geofabrik catalog footprint preview
      POST /api/map/load                   city extract | cached map | region shard
+     POST /api/map/delete                 delete an individual cached map or shard
      POST /api/storage/prune              LRU cache hygiene
      POST /api/locate-video               multipart video geolocation on the active map
      POST /api/stress-test                blind route benchmark with ground truth
@@ -747,6 +748,10 @@
       b.disabled = busy || b.dataset.blocked === "1";
     });
 
+    document.querySelectorAll("[data-delete-map]").forEach((b) => {
+      b.disabled = busy;
+    });
+
     document.querySelectorAll("[data-run-sample]").forEach((b) => {
       const blocked = b.dataset.blocked === "1";
       b.disabled = busy || blocked;
@@ -1132,20 +1137,24 @@
   function installedItems() {
     const shards = S.shards.map((s) => ({
       kind: "SHARD",
+      deleteKind: "shard",
       key: `shard_${s.shard_id}`,
       query: s.shard_id,
       mode: "region_shard",
       name: s.name || s.shard_id,
+      sizeMb: Number(s.size_mb) || 0,
       meta: `${fmtInt(s.num_edges)} e · ${fmtMB(s.size_mb)} MB`,
       radius: 3,
       title: `${s.name || s.shard_id}\n${fmtInt(s.num_edges)} edges · ${fmtFixed(s.total_road_km, 0)} km road · ${fmtMB(s.size_mb)} MB`,
     }));
     const maps = S.cachedMaps.map((m) => ({
       kind: "CITY",
+      deleteKind: "city",
       key: m.cache_key,
       query: m.cache_key,
       mode: "cached",
       name: m.name || m.cache_key,
+      sizeMb: Number(m.size_mb) || 0,
       meta: `r ${fmtFixed(m.radius_km, 1)} km · ${fmtMB(m.size_mb)} MB`,
       radius: Math.max(MIN_RADIUS_KM, Number(m.radius_km) || DEFAULT_RADIUS_KM),
       title: `${m.name || m.cache_key}\n${fmtInt(m.num_edges)} edges · r ${fmtFixed(m.radius_km, 1)} km · ${fmtMB(m.size_mb)} MB`,
@@ -1159,10 +1168,12 @@
     dom.installedCount.textContent = String(items.length);
     const nodes = items.map((it) => {
       const li = document.createElement("li");
-      const btn = document.createElement("button");
       const active = it.key === activeKey;
+      li.className = `inst-row${active ? " active" : ""}`;
+
+      const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = `inst-item${active ? " active" : ""}`;
+      btn.className = "inst-item";
       btn.dataset.load = "installed";
       btn.title = active ? `${it.title}\nActive — click to frame` : `${it.title}\nSwitch (no download)`;
       if (active) btn.setAttribute("aria-current", "true");
@@ -1180,11 +1191,52 @@
           { label: it.name, kind: "installed", btn, noticeEl: dom.storageNotice }
         );
       });
-      li.appendChild(btn);
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "inst-del";
+      delBtn.dataset.deleteMap = it.key;
+      delBtn.title = `Delete ${it.name} (${fmtMB(it.sizeMb)} MB)`;
+      delBtn.setAttribute("aria-label", `Delete ${it.name}`);
+      delBtn.innerHTML = '<svg class="ico ico-12" aria-hidden="true"><use href="#i-trash" /></svg>';
+      delBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        deleteInstalledMap(it, active, delBtn);
+      });
+
+      li.append(btn, delBtn);
       return li;
     });
     dom.installedList.replaceChildren(...nodes);
     syncActionStates();
+  }
+
+  async function deleteInstalledMap(it, isActive, delBtn) {
+    if (S.busy.kind) return;
+    const typeLabel = it.deleteKind === "shard" ? "compiled shard" : "cached city map";
+    const activeNote = isActive ? "\n\nThis map is currently active and will be unloaded." : "";
+    const ok = window.confirm(
+      `Delete ${typeLabel} "${it.name}" (${fmtMB(it.sizeMb)} MB)?${activeNote}\n\nYou can re-download it later at any time.`
+    );
+    if (!ok) return;
+    setBusy("delete", `DELETING ${it.name}`, delBtn);
+    showNotice(dom.storageNotice, "");
+    try {
+      const data = await postJson("/api/map/delete", { key: it.key, kind: it.deleteKind });
+      if (data.active_cleared) {
+        setActiveMap(null);
+      }
+      applyInventory(data);
+      showNotice(
+        dom.storageNotice,
+        `Deleted ${it.name} (${fmtMB(data.freed_mb)} MB freed). Cache now ${fmtMB(data.storage?.total_mb)} MB.`,
+        "ok"
+      );
+    } catch (err) {
+      showNotice(dom.storageNotice, `Delete failed: ${err.message}`, "error");
+    } finally {
+      clearBusy();
+    }
   }
 
   function renderStorage() {
