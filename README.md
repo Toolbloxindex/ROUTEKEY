@@ -10,6 +10,8 @@ DRIFTGEIST takes any clean driving video (dashcam, smartphone, or action camera)
 
 ![DRIFTGEIST v5.0.0 live localization on 477,406-edge Karlsruhe regional shard](docs/assets/hero_karlsruhe_match.png)
 
+> **Demo video (12s accelerated playback, Dark vector + Satellite view):** [`docs/assets/driftgeist_demo.mp4`](docs/assets/driftgeist_demo.mp4) (`PINPOINT LOCK 99.8%`, `3.1 m` symmetric error, `100.0%` overlap over 477,406 road edges)
+
 ---
 
 ## Highlights
@@ -22,8 +24,9 @@ DRIFTGEIST takes any clean driving video (dashcam, smartphone, or action camera)
 - **Lean Local Storage Control:** Choose between `Lean` (<= 2 GB), `Balanced` (<= 8 GB), or `Wide` (<= 32 GB) storage budgets, prune caches by LRU, or delete individual cached city maps and regional shards right from the UI.
 
 <details>
-<summary>More screenshots (Auto Discovery &amp; Manual Map management)</summary>
+<summary>More screenshots (Dark basemap match, Auto Discovery, Manual Map management)</summary>
 
+![Dark vector basemap PINPOINT LOCK](docs/assets/hero_dark_match.png)
 ![Auto Discovery workbench](docs/assets/hero_auto_discovery.png)
 ![Manual Map and Installed Maps management](docs/assets/hero_manual_maps.png)
 
