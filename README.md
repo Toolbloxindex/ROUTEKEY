@@ -9,9 +9,9 @@
 
 ROUTEKEY takes any clean driving video (dashcam, smartphone, or action camera) with **zero GPS, zero EXIF coordinates, and zero HUD watermark reading**, extracts metric vehicle motion from pixels, and pinpoints the exact route on OpenStreetMap. It works globally across right-hand and left-hand traffic, runs locally on **macOS Apple Silicon (MPS)**, **Linux (CUDA)**, and **CPU**, and never requires downloading multi-gigabyte global map dumps up front.
 
-![ROUTEKEY v1.0.0 Zero-Clue Worldwide Auto Discovery live demo (2,099,275 edges, PINPOINT LOCK 99.4%)](docs/assets/routekey_demo_preview.gif)
+![ROUTEKEY v1.0.0 Zero-Clue Worldwide Auto Discovery live demo (2,099,275 edges, PINPOINT LOCK 99.4%)](https://raw.githubusercontent.com/Toolbloxindex/ROUTEKEY/main/docs/assets/routekey_demo_preview.gif)
 
-> **Full HD demo videos:** [Zero-Clue Worldwide Auto Discovery (`18s`, 2.1M edges, `PINPOINT LOCK 99.4%`)](docs/assets/routekey_zero_clue_demo.mp4) · [477k Karlsruhe Satellite & Dark Playback (`14s`, `3.1 m` error, `100.0%` overlap)](docs/assets/routekey_demo.mp4) · [Project writeup on tomdco.com](https://www.tomdco.com/projects/routekey)
+> **Full HD demo videos:** [Zero-Clue Worldwide Auto Discovery (`18s`, 2.1M edges, `PINPOINT LOCK 99.4%`)](https://github.com/Toolbloxindex/ROUTEKEY/blob/main/docs/assets/routekey_zero_clue_demo.mp4) · [477k Karlsruhe Satellite & Dark Playback (`14s`, `3.1 m` error, `100.0%` overlap)](https://github.com/Toolbloxindex/ROUTEKEY/blob/main/docs/assets/routekey_demo.mp4) · [Project writeup on tomdco.com](https://www.tomdco.com/projects/routekey)
 
 ---
 
@@ -27,10 +27,10 @@ ROUTEKEY takes any clean driving video (dashcam, smartphone, or action camera) w
 <details>
 <summary>More screenshots (Satellite match, Dark basemap match, Auto Discovery, Manual Map management)</summary>
 
-![Satellite basemap PINPOINT LOCK on 477k Karlsruhe shard](docs/assets/hero_karlsruhe_match.png)
-![Dark vector basemap PINPOINT LOCK](docs/assets/hero_dark_match.png)
-![Auto Discovery workbench](docs/assets/hero_auto_discovery.png)
-![Manual Map and Installed Maps management](docs/assets/hero_manual_maps.png)
+![Satellite basemap PINPOINT LOCK on 477k Karlsruhe shard](https://raw.githubusercontent.com/Toolbloxindex/ROUTEKEY/main/docs/assets/hero_karlsruhe_match.png)
+![Dark vector basemap PINPOINT LOCK](https://raw.githubusercontent.com/Toolbloxindex/ROUTEKEY/main/docs/assets/hero_dark_match.png)
+![Auto Discovery workbench](https://raw.githubusercontent.com/Toolbloxindex/ROUTEKEY/main/docs/assets/hero_auto_discovery.png)
+![Manual Map and Installed Maps management](https://raw.githubusercontent.com/Toolbloxindex/ROUTEKEY/main/docs/assets/hero_manual_maps.png)
 
 </details>
 
@@ -71,7 +71,7 @@ routekey --port 8780
 Want optional neural radial lens calibration (`AnyCalib`, ~1.2 GB cached on first use) for heavily barrel-distorted wide-angle dashcams and GoPros?
 
 ```bash
-pip install -e ".[calibration]"
+pip install "git+https://github.com/javrtg/AnyCalib.git"
 ```
 
 Want country/state Geofabrik shard compilation (needed for Worldwide Auto Discovery)? Build the included Rust PBF compiler once (~20 seconds):
