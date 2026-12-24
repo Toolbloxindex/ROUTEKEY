@@ -176,6 +176,12 @@ ROUTEKEY was built as a computer-vision and spatial-privacy research project dem
 
 ---
 
+## Related Projects
+
+- **Companion chronolocation tool:** [Chronos](https://github.com/Toolbloxindex/Chronos-OSINT) ([project page](https://www.tomdco.com/projects/chronos)) recovers **when** an audio or video recording was made from electrical grid hum and light flicker (RouteKey recovers **where**; Chronos recovers **when**).
+
+---
+
 ## Author, Citation & License
 
 Created by **Tomás Correia** ([GitHub](https://github.com/Toolbloxindex) · [X](https://x.com/tomdcore) · [tomdco.com](https://www.tomdco.com/projects/routekey)).  
